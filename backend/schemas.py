@@ -10,6 +10,7 @@ class LoginRequest(BaseModel):
     agency: Optional[str] = None
 
 class UserOut(BaseModel):
+    user_id: Optional[str] = None
     username: str
     role: str
     committee: Optional[str] = None
@@ -154,11 +155,42 @@ class ProposalCreate(BaseModel):
     latitude: float
     longitude: float
     exec: str
-    cost: float
-    timespan: int
+    cost: float = Field(..., gt=0.0)
+    timespan: int = Field(..., ge=1, le=15)
     goal: Optional[str] = None
     proposal_date: Optional[date] = None
     components: Optional[List[ProposalComponentInput]] = None
+
+class ProposalUpdate(BaseModel):
+    name: Optional[str] = None
+    location: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    exec: Optional[str] = None
+    cost: Optional[float] = Field(None, gt=0.0)
+    timespan: Optional[int] = Field(None, ge=1, le=15)
+    goal: Optional[str] = None
+    status: Optional[str] = None
+    review_notes: Optional[str] = None
+
+class ProposalStatusUpdate(BaseModel):
+    status: str
+    review_notes: Optional[str] = None
+
+class ProposalRatingCreate(BaseModel):
+    rating: int = Field(..., ge=1, le=5)
+    comment: Optional[str] = None
+
+class ProposalRatingOut(BaseModel):
+    proposal_id: str
+    user_id: str
+    username: str
+    rating: int
+    comment: Optional[str] = None
+    average_rating: Optional[float] = None
+    rating_count: int = 0
+    user_rating: Optional[int] = None
+    created_at: datetime
 
 class ProposalApproveRequest(BaseModel):
     approved_start_date: Optional[date] = None
@@ -193,6 +225,9 @@ class ProposalOut(BaseModel):
     suggested_end_date: Optional[date] = None
     review_notes: Optional[str] = None
     components: List[ComponentOut] = []
+    average_rating: Optional[float] = None
+    rating_count: int = 0
+    user_rating: Optional[int] = None
 
     class Config:
         from_attributes = True

@@ -8,6 +8,13 @@ import { User } from '../types';
 import { useTheme } from '../context/ThemeContext';
 import { useLanguage } from '../context/LanguageContext';
 import civicgridLogo from '../assets/civicgrid-logo.png';
+import {
+  isAuthenticatedUser,
+  isCitizenRole,
+  canAccessApprovalsPortal,
+  canAccessProgressDesk,
+  canAccessAdminConsole,
+} from '../utils/rbac';
 
 interface NavbarProps {
   activeTab: string;
@@ -52,18 +59,49 @@ export const Navbar: React.FC<NavbarProps> = ({
     };
   }, [mobileMenuOpen]);
 
-  const tabs = [
-    { id: 'map', labelKey: 'nav.map', fallback: 'Civic GIS Map', icon: MapPin },
-    { id: 'analytics', labelKey: 'nav.analytics', fallback: 'Analytics & Gantt', icon: BarChart3 },
-    { id: 'proposals', labelKey: 'nav.proposals', fallback: 'DPP & RCPSP Lab', icon: FileSpreadsheet },
-    { id: 'approvals', labelKey: 'nav.approvals', fallback: 'Approvals (ECNEC/MOP)', icon: CheckCircle2 },
-    { id: 'progress', labelKey: 'nav.progress', fallback: 'Agency Progress Desk', icon: Building2 },
-    { id: 'admin', labelKey: 'nav.admin', fallback: 'Admin & Audit', icon: ShieldCheck },
-    { id: 'ai', labelKey: 'nav.ai', fallback: 'AI Urban Advisor', icon: Sparkles },
-  ];
+  const citizenView = isCitizenRole(user);
 
-  const getRoleBadgeColor = (role?: string) => {
-    switch (role) {
+  const tabs = [
+    { id: 'map', labelKey: 'nav.map', fallback: 'Civic GIS Map', icon: MapPin, visible: true },
+    { id: 'analytics', labelKey: 'nav.analytics', fallback: 'Analytics & Gantt', icon: BarChart3, visible: true },
+    {
+      id: 'proposals',
+      labelKey: citizenView ? 'nav.proposals_public' : 'nav.proposals',
+      fallback: citizenView
+        ? (isBn ? 'পৌর প্রস্তাবনা' : 'Municipal Proposals')
+        : 'DPP & RCPSP Lab',
+      icon: FileSpreadsheet,
+      visible: true,
+    },
+    {
+      id: 'approvals',
+      labelKey: 'nav.approvals',
+      fallback: 'Approvals (ECNEC/MOP)',
+      icon: CheckCircle2,
+      visible: canAccessApprovalsPortal(user),
+    },
+    {
+      id: 'progress',
+      labelKey: 'nav.progress',
+      fallback: 'Agency Progress Desk',
+      icon: Building2,
+      visible: canAccessProgressDesk(user),
+    },
+    {
+      id: 'admin',
+      labelKey: 'nav.admin',
+      fallback: 'Admin & Audit',
+      icon: ShieldCheck,
+      visible: canAccessAdminConsole(user),
+    },
+    { id: 'ai', labelKey: 'nav.ai', fallback: 'AI Urban Advisor', icon: Sparkles, visible: true },
+  ].filter(tab => tab.visible);
+
+  const getRoleBadgeColor = (u?: User | null) => {
+    if (!isAuthenticatedUser(u)) {
+      return 'bg-slate-100 text-slate-700 dark:bg-slate-800/80 dark:text-slate-300 border-slate-300 dark:border-slate-700';
+    }
+    switch (u?.role) {
       case 'SYSADMIN':
         return 'bg-purple-100 text-purple-800 dark:bg-purple-900/40 dark:text-purple-300 border-purple-300 dark:border-purple-800';
       case 'ECNEC':
@@ -81,12 +119,24 @@ export const Navbar: React.FC<NavbarProps> = ({
   };
 
   const getDisplayRoleName = (u: User | null) => {
-    if (!u || u.role === 'APP') return isBn ? 'নাগরিক' : 'Citizen';
-    if (u.role === 'SYSADMIN') return isBn ? 'অ্যাডমিন' : 'Admin';
-    if (u.role === 'ECNEC') return isBn ? 'একনেক' : 'ECNEC';
-    if (u.role === 'MOP') return isBn ? 'মপ' : 'MOP';
-    if (u.agency) return `${u.agency}`;
-    return u.role;
+    if (!isAuthenticatedUser(u)) return isBn ? 'অতিথি' : 'Guest';
+    const role = (u?.role || 'APP').toUpperCase();
+    const uname = (u?.username || '').toLowerCase();
+    const uid = (u?.user_id || '').toLowerCase();
+    if (role === 'APP' || role === 'CITIZEN') {
+      if (uid === 'citizen_b' || uname === 'citizen_b') {
+        return isBn ? 'নাগরিক বি' : 'Citizen B';
+      }
+      if (uid === 'citizen_a' || uname === 'citizen') {
+        return isBn ? 'নাগরিক এ' : 'Citizen A';
+      }
+      return isBn ? 'নাগরিক' : 'Citizen';
+    }
+    if (role === 'SYSADMIN') return isBn ? 'অ্যাডমিন' : 'Admin';
+    if (role === 'ECNEC') return isBn ? 'একনেক' : 'ECNEC';
+    if (role === 'MOP') return isBn ? 'মপ' : 'MOP';
+    if (u?.agency) return `${u.agency}`;
+    return u?.role || 'User';
   };
 
   return (
@@ -208,7 +258,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* User / Quick Login Button */}
             <button
               onClick={onOpenQuickLogin}
-              className={`hidden sm:flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold border transition shadow-xs ${getRoleBadgeColor(user?.role)}`}
+              className={`hidden sm:flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold border transition shadow-xs ${getRoleBadgeColor(user)}`}
               title="Switch user role"
             >
               <UserCheck className="w-3.5 h-3.5 flex-shrink-0" />
@@ -300,7 +350,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     setMobileMenuOpen(false);
                     onOpenQuickLogin();
                   }}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${getRoleBadgeColor(user?.role)}`}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${getRoleBadgeColor(user)}`}
                 >
                   {getDisplayRoleName(user)} ▾
                 </button>

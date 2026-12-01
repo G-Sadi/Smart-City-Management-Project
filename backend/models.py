@@ -1,7 +1,7 @@
 from datetime import datetime, date
 from typing import Optional, List
 from sqlalchemy import (
-    Column, String, Integer, Float, Date, DateTime, ForeignKey, Text, Boolean
+    Column, String, Integer, Float, Date, DateTime, ForeignKey, Text, Boolean, UniqueConstraint
 )
 from sqlalchemy.orm import declarative_base, relationship
 
@@ -85,17 +85,38 @@ class Proposal(Base):
     proposal_date = Column(Date, nullable=False)
 
     # Workflow & Approval fields
-    status = Column(String(50), default="Pending", index=True)  # 'Pending', 'Approved', 'Rejected'
+    status = Column(String(50), default="Pending", index=True)  # 'Pending', 'Under Review', 'Revision Requested', 'Approved', 'Rejected', 'Withdrawn'
     approving_authority = Column(String(50), nullable=False)  # 'MOP' (cost <= 50) or 'ECNEC' (cost > 50)
     suggested_start_date = Column(Date, nullable=True)
     suggested_end_date = Column(Date, nullable=True)
     review_notes = Column(Text, nullable=True)
     approved_at = Column(DateTime, nullable=True)
+    average_rating = Column(Float, nullable=True)
+    rating_count = Column(Integer, default=0)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     agency = relationship("Agency", back_populates="proposals")
     components = relationship("Component", back_populates="proposal", cascade="all, delete-orphan")
+    ratings = relationship("ProposalRating", back_populates="proposal", cascade="all, delete-orphan")
+
+
+class ProposalRating(Base):
+    __tablename__ = "proposal_ratings"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    proposal_id = Column(String(50), ForeignKey("proposals.proposal_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(100), nullable=False, index=True)
+    username = Column(String(100), nullable=False)
+    rating = Column(Integer, nullable=False)  # 1 to 5
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    proposal = relationship("Proposal", back_populates="ratings")
+
+    __table_args__ = (
+        UniqueConstraint("proposal_id", "user_id", name="uq_proposal_user_rating"),
+    )
 
 
 class Component(Base):
@@ -181,4 +202,3 @@ class AuditLog(Base):
     details = Column(Text, nullable=False)
     prev_hash = Column(String(64), nullable=False)
     hash = Column(String(64), nullable=False)
-

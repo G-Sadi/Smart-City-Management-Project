@@ -3,7 +3,8 @@ import {
   rawAgencies, rawConstraints
 } from './data/initialData';
 import {
-  Project, ProjectDetail, Proposal, ComponentItem, Agency,
+  Project, ProjectDetail, Proposal, ProposalUpdateInput, ProposalRatingResponse,
+  ComponentItem, Agency,
   ConstraintItem, IngestionAudit, AnalyticsOverview,
   PlannedVsProjectedSeries, LocationDistribution,
   AIAdvisorResponse, TimeframeSuggestion, CitizenFeedback, User,
@@ -13,10 +14,22 @@ import {
   CivicIssueCategory
 } from './types';
 import { calculateProjectRiskForecast } from './riskEngine';
+import {
+  getActiveUserId,
+  isAuthenticatedUser,
+  canCreateProposal,
+  canEditProposal,
+  canDeleteProposal,
+  canApproveOrRejectProposal,
+  canManageProposalStatus,
+  isExecRole,
+  isAdminRole,
+} from './utils/rbac';
 
 const STORAGE_KEYS = {
   PROJECTS: 'civicgrid_browser_projects',
   PROPOSALS: 'civicgrid_browser_proposals',
+  PROPOSAL_RATINGS: 'civicgrid_browser_proposal_ratings',
   COMPONENTS: 'civicgrid_browser_components',
   CONSTRAINTS: 'civicgrid_browser_constraints',
   FEEDBACKS: 'civicgrid_browser_feedbacks',
@@ -24,6 +37,15 @@ const STORAGE_KEYS = {
   CIVIC_ISSUES: 'civicgrid_browser_civic_issues',
   AUDIT_CHAIN: 'civicgrid_browser_audit_chain',
 };
+
+interface StoredProposalRating {
+  proposal_id: string;
+  user_id: string;
+  username: string;
+  rating: number;
+  comment?: string;
+  created_at: string;
+}
 
 export async function computeSha256(message: string): Promise<string> {
   if (typeof window !== 'undefined' && window.crypto && window.crypto.subtle) {
@@ -76,6 +98,7 @@ function addDays(d: Date, days: number): Date {
 class BrowserEngine {
   private projects: Project[] = [];
   private proposals: Proposal[] = [];
+  private proposalRatings: Record<string, StoredProposalRating> = {};
   private components: ComponentItem[] = [];
   private agencies: Agency[] = [];
   private constraints: ConstraintItem[] = [];
@@ -158,6 +181,19 @@ class BrowserEngine {
       }
     } else {
       this.feedbacks = [];
+    }
+
+    // Proposal Ratings (strictly keyed by `${proposal_id}::${user_id}`)
+    const savedRatings = getStorage(STORAGE_KEYS.PROPOSAL_RATINGS);
+    if (savedRatings) {
+      try {
+        const parsed = JSON.parse(savedRatings);
+        this.proposalRatings = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        this.proposalRatings = {};
+      }
+    } else {
+      this.proposalRatings = {};
     }
 
     // Civic Issues
@@ -288,11 +324,47 @@ class BrowserEngine {
   private saveState() {
     localStorage.setItem(STORAGE_KEYS.PROJECTS, JSON.stringify(this.projects));
     localStorage.setItem(STORAGE_KEYS.PROPOSALS, JSON.stringify(this.proposals));
+    localStorage.setItem(STORAGE_KEYS.PROPOSAL_RATINGS, JSON.stringify(this.proposalRatings));
     localStorage.setItem(STORAGE_KEYS.COMPONENTS, JSON.stringify(this.components));
     localStorage.setItem(STORAGE_KEYS.CONSTRAINTS, JSON.stringify(this.constraints));
     localStorage.setItem(STORAGE_KEYS.FEEDBACKS, JSON.stringify(this.feedbacks));
     localStorage.setItem(STORAGE_KEYS.CIVIC_ISSUES, JSON.stringify(this.civicIssues));
     localStorage.setItem(STORAGE_KEYS.AUDIT_CHAIN, JSON.stringify(this.auditChain));
+  }
+
+  private getActiveUser(): User | null {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+      const raw = localStorage.getItem('civicgrid_user') || localStorage.getItem('samurai_user');
+      if (!raw) return null;
+      return JSON.parse(raw) as User;
+    } catch {
+      return null;
+    }
+  }
+
+  private computeProposalRatingAgg(proposalId: string, activeUserId: string | null) {
+    const entries = Object.values(this.proposalRatings).filter(r => r.proposal_id === proposalId);
+    const count = entries.length;
+    const avg = count > 0
+      ? Number((entries.reduce((sum, r) => sum + r.rating, 0) / count).toFixed(2))
+      : null;
+    const userRating = activeUserId
+      ? (this.proposalRatings[`${proposalId}::${activeUserId}`]?.rating ?? null)
+      : null;
+    return { avg, count, userRating };
+  }
+
+  private enrichProposal(p: Proposal, activeUserId: string | null): Proposal {
+    const comps = this.components.filter(c => c.proposal_id === p.proposal_id);
+    const { avg, count, userRating } = this.computeProposalRatingAgg(p.proposal_id, activeUserId);
+    return {
+      ...p,
+      components: comps.length > 0 ? comps : (p.components || []),
+      average_rating: avg,
+      rating_count: count,
+      user_rating: userRating,
+    };
   }
 
   private loadDefaultCivicIssues(): CivicIssue[] {
@@ -701,13 +773,33 @@ class BrowserEngine {
     return newFb;
   }
 
-  public getProposals(params?: { authority?: string; agency?: string; status?: string }): Proposal[] {
-    return this.proposals.filter(p => {
-      if (params?.authority && p.approving_authority !== params.authority) return false;
-      if (params?.agency && p.exec !== params.agency) return false;
-      if (params?.status && p.status !== params.status) return false;
-      return true;
-    });
+  public getProposals(params?: { authority?: string; agency?: string; status?: string; search?: string; location?: string }): Proposal[] {
+    const activeUserId = getActiveUserId(this.getActiveUser());
+    return this.proposals
+      .filter(p => {
+        if (params?.authority && p.approving_authority !== params.authority) return false;
+        if (params?.agency && p.exec !== params.agency) return false;
+        if (params?.status && p.status !== params.status) return false;
+        if (params?.location && !p.location.toLowerCase().includes(params.location.toLowerCase())) return false;
+        if (params?.search) {
+          const q = params.search.toLowerCase();
+          return (
+            p.name.toLowerCase().includes(q) ||
+            p.proposal_id.toLowerCase().includes(q) ||
+            p.location.toLowerCase().includes(q) ||
+            p.exec.toLowerCase().includes(q)
+          );
+        }
+        return true;
+      })
+      .map(p => this.enrichProposal(p, activeUserId));
+  }
+
+  public getProposalDetail(id: string): Proposal {
+    const prop = this.proposals.find(p => p.proposal_id === id);
+    if (!prop) throw new Error(`Proposal ${id} not found.`);
+    const activeUserId = getActiveUserId(this.getActiveUser());
+    return this.enrichProposal(prop, activeUserId);
   }
 
   public createProposal(data: {
@@ -721,6 +813,14 @@ class BrowserEngine {
     goal?: string;
     components?: any[];
   }): Proposal {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser)) {
+      throw new Error('Authentication required. Please sign in to create proposals.');
+    }
+    if (!canCreateProposal(activeUser)) {
+      throw new Error('Forbidden: Citizens cannot create proposals. Requires SYSADMIN or Executing Agency role.');
+    }
+
     const newId = `prop_${Math.random().toString(36).substring(2, 9)}`;
     const authority = data.cost <= 50 ? 'MOP' : 'ECNEC';
     const tf = this.suggestOptimalTimeframe(data.cost, data.timespan, data.exec, data.location);
@@ -742,9 +842,11 @@ class BrowserEngine {
       suggested_end_date: tf.optimal_end_date,
       review_notes: `Auto-analyzed optimal start: ${tf.optimal_start_date}. ${tf.earliest_available_slot_reason}`,
       components: [],
+      average_rating: null,
+      rating_count: 0,
+      user_rating: null,
     };
 
-    // Components
     const compInputs = data.components || [
       { component_type: 'goods', budget_ratio: 0.4 },
       { component_type: 'works', budget_ratio: 0.6 },
@@ -770,50 +872,255 @@ class BrowserEngine {
     });
 
     this.proposals.unshift(newProp);
+    this.appendAuditLog(
+      'PROPOSAL_CREATED',
+      activeUser?.username || 'officer',
+      `Created proposal ${newId} (${newProp.name}, ${newProp.cost} Cr Tk, exec=${newProp.exec})`
+    );
     this.saveState();
-    return newProp;
+    return this.enrichProposal(newProp, getActiveUserId(activeUser));
+  }
+
+  public updateProposal(id: string, updates: ProposalUpdateInput): Proposal {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser)) {
+      throw new Error('Authentication required. Please sign in to edit proposals.');
+    }
+    if (!canEditProposal(activeUser)) {
+      throw new Error('Forbidden: Citizens have read-only access and cannot edit proposals.');
+    }
+
+    const prop = this.proposals.find(p => p.proposal_id === id);
+    if (!prop) throw new Error(`Proposal ${id} not found.`);
+
+    let scheduleDirty = false;
+    if (updates.name !== undefined && updates.name.trim()) prop.name = updates.name.trim();
+    if (updates.location !== undefined && updates.location !== prop.location) {
+      prop.location = updates.location;
+      scheduleDirty = true;
+    }
+    if (updates.latitude !== undefined) prop.latitude = updates.latitude;
+    if (updates.longitude !== undefined) prop.longitude = updates.longitude;
+    if (updates.exec !== undefined && updates.exec !== prop.exec) {
+      prop.exec = updates.exec;
+      scheduleDirty = true;
+    }
+    if (updates.cost !== undefined && updates.cost > 0 && updates.cost !== prop.cost) {
+      prop.cost = updates.cost;
+      prop.approving_authority = prop.cost <= 50 ? 'MOP' : 'ECNEC';
+      scheduleDirty = true;
+    }
+    if (updates.timespan !== undefined && updates.timespan >= 1 && updates.timespan !== prop.timespan) {
+      prop.timespan = updates.timespan;
+      scheduleDirty = true;
+    }
+    if (updates.goal !== undefined) prop.goal = updates.goal;
+    if (updates.review_notes !== undefined) prop.review_notes = updates.review_notes;
+
+    if (updates.status !== undefined && updates.status !== prop.status) {
+      if ((updates.status === 'Approved' || updates.status === 'Rejected') && !isAdminRole(activeUser)) {
+        throw new Error('Forbidden: Only SYSADMIN or MOP/ECNEC approving authorities can approve/reject.');
+      }
+      prop.status = updates.status;
+    }
+
+    if (scheduleDirty) {
+      const tf = this.suggestOptimalTimeframe(prop.cost, prop.timespan, prop.exec, prop.location);
+      prop.suggested_start_date = tf.optimal_start_date;
+      prop.suggested_end_date = tf.optimal_end_date;
+
+      this.components.forEach(c => {
+        if (c.proposal_id === id) {
+          c.ececuting_agency = prop.exec;
+          c.allocated_cost = Number((prop.cost * (c.budget_ratio || 0.5)).toFixed(2));
+        }
+      });
+    }
+
+    this.appendAuditLog(
+      'PROPOSAL_UPDATED',
+      activeUser?.username || 'officer',
+      `Updated proposal ${id} (${prop.name}, ${prop.cost} Cr Tk, status=${prop.status})`
+    );
+    this.saveState();
+    return this.enrichProposal(prop, getActiveUserId(activeUser));
+  }
+
+  public updateProposalStatus(id: string, status: string, reviewNotes?: string): Proposal {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser)) {
+      throw new Error('Authentication required. Please sign in to manage proposal status.');
+    }
+    if (!canManageProposalStatus(activeUser)) {
+      throw new Error('Forbidden: Citizens have read-only access and cannot change proposal status.');
+    }
+
+    const prop = this.proposals.find(p => p.proposal_id === id);
+    if (!prop) throw new Error(`Proposal ${id} not found.`);
+
+    if (status === 'Approved' || status === 'Rejected') {
+      if (!canApproveOrRejectProposal(activeUser, prop.cost)) {
+        throw new Error(`Forbidden: Only SYSADMIN or authorized approving committee can set status to ${status}.`);
+      }
+    } else if (isExecRole(activeUser) && !['Pending', 'Under Review', 'Revision Requested', 'Withdrawn'].includes(status)) {
+      throw new Error(`Invalid status transition for Executing Agency: ${status}`);
+    }
+
+    prop.status = status;
+    if (reviewNotes !== undefined) prop.review_notes = reviewNotes;
+
+    if (status === 'Approved') {
+      this._convertProposalToProjectInternal(prop);
+      this.recalculateAllSchedules();
+    }
+
+    this.appendAuditLog(
+      'PROPOSAL_STATUS_UPDATED',
+      activeUser?.username || 'officer',
+      `Updated status of ${id} to ${status}`
+    );
+    this.saveState();
+    return this.enrichProposal(prop, getActiveUserId(activeUser));
+  }
+
+  public deleteProposal(id: string): { message: string; proposal_id: string } {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser)) {
+      throw new Error('Authentication required. Please sign in to delete proposals.');
+    }
+    if (!canDeleteProposal(activeUser)) {
+      throw new Error('Forbidden: Citizens cannot delete proposals.');
+    }
+
+    const idx = this.proposals.findIndex(p => p.proposal_id === id);
+    if (idx < 0) throw new Error(`Proposal ${id} not found.`);
+
+    const propName = this.proposals[idx].name;
+    this.proposals.splice(idx, 1);
+    this.components = this.components.filter(c => c.proposal_id !== id);
+    Object.keys(this.proposalRatings).forEach(k => {
+      if (this.proposalRatings[k].proposal_id === id) {
+        delete this.proposalRatings[k];
+      }
+    });
+
+    this.appendAuditLog(
+      'PROPOSAL_DELETED',
+      activeUser?.username || 'officer',
+      `Deleted proposal ${id} (${propName})`
+    );
+    this.saveState();
+    return { message: `Proposal ${id} deleted successfully.`, proposal_id: id };
+  }
+
+  public rateProposal(proposalId: string, rating: number, comment?: string): ProposalRatingResponse {
+    const activeUser = this.getActiveUser();
+    const uid = getActiveUserId(activeUser);
+    if (!uid || !isAuthenticatedUser(activeUser)) {
+      throw new Error('Authentication required: Please select or sign in to an active account to submit a rating.');
+    }
+
+    const prop = this.proposals.find(p => p.proposal_id === proposalId);
+    if (!prop) throw new Error(`Proposal ${proposalId} not found.`);
+
+    const cleanRating = Math.round(Number(rating));
+    if (!Number.isFinite(cleanRating) || cleanRating < 1 || cleanRating > 5) {
+      throw new Error('Rating must be a whole number between 1 and 5.');
+    }
+
+    const compositeKey = `${proposalId}::${uid}`;
+    if (this.proposalRatings[compositeKey]) {
+      throw new Error('You have already rated this proposal. Only one rating per person is permitted.');
+    }
+
+    const nowIso = new Date().toISOString();
+    this.proposalRatings[compositeKey] = {
+      proposal_id: proposalId,
+      user_id: uid,
+      username: activeUser?.username || uid,
+      rating: cleanRating,
+      comment: comment?.trim() || undefined,
+      created_at: nowIso,
+    };
+
+    const { avg, count } = this.computeProposalRatingAgg(proposalId, uid);
+    prop.average_rating = avg;
+    prop.rating_count = count;
+
+    this.saveState();
+
+    return {
+      proposal_id: proposalId,
+      user_id: uid,
+      username: activeUser?.username || uid,
+      rating: cleanRating,
+      comment: comment?.trim(),
+      average_rating: avg,
+      rating_count: count,
+      user_rating: cleanRating,
+      created_at: nowIso,
+    };
+  }
+
+  private _convertProposalToProjectInternal(prop: Proposal, approvedStartDate?: string): string {
+    const newPid = prop.proposal_id.replace('prop', 'proj');
+    const finalPid = newPid === prop.proposal_id ? `proj_${prop.proposal_id}` : newPid;
+    const startStr = approvedStartDate || prop.suggested_start_date || formatDate(new Date());
+    const plannedEnd = prop.suggested_end_date || formatDate(addYears(parseDate(startStr), prop.timespan));
+
+    if (!this.projects.some(p => p.project_id === finalPid)) {
+      const newProj: Project = {
+        project_id: finalPid,
+        name: prop.name,
+        location: prop.location,
+        latitude: prop.latitude,
+        longitude: prop.longitude,
+        exec: prop.exec,
+        cost: prop.cost,
+        timespan: prop.timespan,
+        goal: prop.goal,
+        start_date: startStr,
+        completion: 0,
+        actual_cost: 0,
+        planned_end_date: plannedEnd,
+        projected_end_date: plannedEnd,
+        status: 'Approved',
+      };
+      this.projects.push(newProj);
+
+      this.components.forEach(c => {
+        if (c.proposal_id === prop.proposal_id) {
+          c.project_id = finalPid;
+          c.status = 'Approved';
+        }
+      });
+    }
+    return finalPid;
   }
 
   public approveProposal(id: string, notes?: string, approvedStartDate?: string): { message: string; project_id: string } {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser)) {
+      throw new Error('Authentication required. Please sign in to approve proposals.');
+    }
+
     const prop = this.proposals.find(p => p.proposal_id === id);
     if (!prop) throw new Error(`Proposal ${id} not found.`);
+
+    if (!canApproveOrRejectProposal(activeUser, prop.cost)) {
+      throw new Error('Forbidden: Your active role does not have statutory authority to approve this proposal.');
+    }
 
     prop.status = 'Approved';
     prop.review_notes = notes || 'Approved by authority';
 
-    const newPid = prop.proposal_id.replace('prop', 'proj');
-    const startStr = approvedStartDate || prop.suggested_start_date || formatDate(new Date());
-    const plannedEnd = prop.suggested_end_date || formatDate(addYears(parseDate(startStr), prop.timespan));
-
-    const newProj: Project = {
-      project_id: newPid,
-      name: prop.name,
-      location: prop.location,
-      latitude: prop.latitude,
-      longitude: prop.longitude,
-      exec: prop.exec,
-      cost: prop.cost,
-      timespan: prop.timespan,
-      goal: prop.goal,
-      start_date: startStr,
-      completion: 0,
-      actual_cost: 0,
-      planned_end_date: plannedEnd,
-      projected_end_date: plannedEnd,
-      status: 'Approved',
-    };
-
-    this.projects.push(newProj);
-
-    // Transfer components
-    this.components.forEach(c => {
-      if (c.proposal_id === id) {
-        c.project_id = newPid;
-        c.status = 'Approved';
-      }
-    });
-
+    const newPid = this._convertProposalToProjectInternal(prop, approvedStartDate);
     this.recalculateAllSchedules();
+    this.appendAuditLog(
+      'PROPOSAL_APPROVED',
+      activeUser?.username || 'approver',
+      `Approved proposal ${id} -> project ${newPid}`
+    );
     return {
       message: `Proposal ${id} approved successfully and transitioned to project ${newPid}.`,
       project_id: newPid,
@@ -821,11 +1128,25 @@ class BrowserEngine {
   }
 
   public rejectProposal(id: string, reason: string): { message: string; reason: string } {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser)) {
+      throw new Error('Authentication required. Please sign in to reject proposals.');
+    }
+
     const prop = this.proposals.find(p => p.proposal_id === id);
     if (!prop) throw new Error(`Proposal ${id} not found.`);
 
+    if (!canApproveOrRejectProposal(activeUser, prop.cost)) {
+      throw new Error('Forbidden: Your active role does not have statutory authority to reject this proposal.');
+    }
+
     prop.status = 'Rejected';
     prop.review_notes = reason;
+    this.appendAuditLog(
+      'PROPOSAL_REJECTED',
+      activeUser?.username || 'approver',
+      `Rejected proposal ${id}: ${reason}`
+    );
     this.saveState();
     return { message: `Proposal ${id} rejected.`, reason };
   }

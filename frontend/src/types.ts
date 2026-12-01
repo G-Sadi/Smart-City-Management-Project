@@ -62,12 +62,40 @@ export interface Proposal {
   timespan: number;
   goal?: string;
   proposal_date: string;
-  status: 'Pending' | 'Approved' | 'Rejected' | string;
+  status: 'Pending' | 'Under Review' | 'Revision Requested' | 'Approved' | 'Rejected' | 'Withdrawn' | string;
   approving_authority: 'ECNEC' | 'MOP' | string;
   suggested_start_date?: string;
   suggested_end_date?: string;
   review_notes?: string;
   components: ComponentItem[];
+  average_rating?: number | null;
+  rating_count?: number;
+  user_rating?: number | null;
+}
+
+export interface ProposalUpdateInput {
+  name?: string;
+  location?: string;
+  latitude?: number;
+  longitude?: number;
+  exec?: string;
+  cost?: number;
+  timespan?: number;
+  goal?: string;
+  status?: string;
+  review_notes?: string;
+}
+
+export interface ProposalRatingResponse {
+  proposal_id: string;
+  user_id: string;
+  username: string;
+  rating: number;
+  comment?: string;
+  average_rating: number | null;
+  rating_count: number;
+  user_rating: number | null;
+  created_at: string;
 }
 
 export interface TimeframeSuggestion {
@@ -317,6 +345,7 @@ export interface AIAdvisorResponse {
 }
 
 export interface User {
+  user_id?: string;
   username: string;
   role: 'SYSADMIN' | 'ECNEC' | 'MOP' | 'EXEC' | 'APP' | string;
   committee?: string;

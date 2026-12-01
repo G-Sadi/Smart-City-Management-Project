@@ -1,20 +1,34 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  CheckCircle2, XCircle, AlertCircle, Building2, MapPin, 
-  Calendar, DollarSign, Filter, Clock, ShieldCheck, FileCheck 
+import {
+  CheckCircle2, XCircle, Building2, MapPin, DollarSign, Filter,
+  Clock, ShieldCheck, FileCheck, Eye, Edit3, Trash2, Lock, X, AlertCircle, Star
 } from 'lucide-react';
 import { Proposal, User } from '../types';
 import { api } from '../api';
+import {
+  isCitizenRole,
+  canEditProposal,
+  canDeleteProposal,
+  canApproveOrRejectProposal,
+} from '../utils/rbac';
 
 interface ApprovingPortalProps {
   user: User | null;
   onActionComplete: () => void;
+  onSelectProposal?: (proposal: Proposal) => void;
+  onEditProposal?: (proposal: Proposal) => void;
+  onRedirectToPublicProposals?: () => void;
 }
 
 export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
   user,
-  onActionComplete
+  onActionComplete,
+  onSelectProposal,
+  onEditProposal,
+  onRedirectToPublicProposals,
 }) => {
+  const isCitizen = isCitizenRole(user);
+
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [loading, setLoading] = useState(true);
   const [authorityFilter, setAuthorityFilter] = useState<'ALL' | 'MOP' | 'ECNEC'>(
@@ -22,11 +36,28 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
   );
   const [statusFilter, setStatusFilter] = useState('Pending');
 
-  // Action state
+  // Action modal / confirmation state (replacing native browser prompt)
+  const [decisionModal, setDecisionModal] = useState<{
+    proposal: Proposal;
+    mode: 'approve' | 'reject';
+    notes: string;
+  } | null>(null);
+
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
-  const [actionSuccessMessage, setActionSuccessMessage] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Synchronize authority filter when user role changes
+  useEffect(() => {
+    if (user?.role === 'ECNEC') setAuthorityFilter('ECNEC');
+    else if (user?.role === 'MOP') setAuthorityFilter('MOP');
+    else setAuthorityFilter('ALL');
+    setDecisionModal(null);
+    setConfirmDeleteId(null);
+  }, [user?.username, user?.role]);
 
   const loadProposals = async () => {
+    if (isCitizen) return;
     setLoading(true);
     try {
       const auth = authorityFilter === 'ALL' ? undefined : authorityFilter;
@@ -41,44 +72,90 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
   };
 
   useEffect(() => {
-    loadProposals();
-  }, [authorityFilter, statusFilter]);
+    if (!isCitizen) {
+      loadProposals();
+    }
+  }, [authorityFilter, statusFilter, isCitizen, user?.username, user?.role]);
 
-  const handleApprove = async (prop: Proposal) => {
-    const notes = prompt(`Enter approval notes for ${prop.name}:`, 'Approved per statutory DPP review standards.');
-    if (notes === null) return;
+  // Strict Component-Level Guard against Citizen Access
+  if (isCitizen) {
+    return (
+      <div className="max-w-xl mx-auto my-10 p-8 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-lg text-center space-y-4">
+        <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h3 className="text-base font-bold text-slate-900 dark:text-white">
+          Approving Authority Restricted Workspace
+        </h3>
+        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+          Statutory DPP Approval & Rejection actions are restricted to <strong>ECNEC</strong>, <strong>MOP</strong>, and{' '}
+          <strong>System Admin</strong> officials. As a Citizen, you have read-only viewing and single-rating access in the Municipal Proposals Portal.
+        </p>
+        {onRedirectToPublicProposals && (
+          <button
+            onClick={onRedirectToPublicProposals}
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shadow-sm cursor-pointer"
+          >
+            Open Municipal Proposals Portal
+          </button>
+        )}
+      </div>
+    );
+  }
 
-    setActionLoadingId(prop.proposal_id);
+  const showBanner = (type: 'success' | 'error', text: string) => {
+    setActionMessage({ type, text });
+    setTimeout(() => setActionMessage(null), 4000);
+  };
+
+  const handleConfirmDecision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!decisionModal) return;
+
+    const { proposal, mode, notes } = decisionModal;
+    setActionLoadingId(proposal.proposal_id);
     try {
-      const res = await api.approveProposal(prop.proposal_id, notes);
-      setActionSuccessMessage(res.message);
-      setTimeout(() => setActionSuccessMessage(null), 4000);
+      if (mode === 'approve') {
+        const res = await api.approveProposal(
+          proposal.proposal_id,
+          notes.trim() || 'Approved per statutory DPP review standards.'
+        );
+        showBanner('success', res.message);
+      } else {
+        const res = await api.rejectProposal(
+          proposal.proposal_id,
+          notes.trim() || 'Proposal returned due to budget or schedule conflicts.'
+        );
+        showBanner('success', res.message);
+      }
+      setDecisionModal(null);
       loadProposals();
       onActionComplete();
     } catch (err: any) {
-      alert(`Approval failed: ${err.message}`);
+      showBanner('error', err?.message || 'Decision failed.');
     } finally {
       setActionLoadingId(null);
     }
   };
 
-  const handleReject = async (prop: Proposal) => {
-    const reason = prompt(`Enter rejection reason for ${prop.name}:`, 'Proposal rejected due to location saturation or budget cap.');
-    if (!reason) return;
-
-    setActionLoadingId(prop.proposal_id);
+  const handleDelete = async (proposalId: string) => {
+    if (!canDeleteProposal(user)) return;
+    setActionLoadingId(proposalId);
     try {
-      const res = await api.rejectProposal(prop.proposal_id, reason);
-      setActionSuccessMessage(res.message);
-      setTimeout(() => setActionSuccessMessage(null), 4000);
+      const res = await api.deleteProposal(proposalId);
+      setConfirmDeleteId(null);
+      showBanner('success', res.message);
       loadProposals();
       onActionComplete();
     } catch (err: any) {
-      alert(`Rejection failed: ${err.message}`);
+      showBanner('error', err?.message || 'Delete failed.');
     } finally {
       setActionLoadingId(null);
     }
   };
+
+  const allowEdit = canEditProposal(user);
+  const allowDelete = canDeleteProposal(user);
 
   return (
     <div className="space-y-6">
@@ -92,13 +169,13 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
         </div>
         <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
           Statutory Development Project Proforma (DPP) Approval Desk. Under National Planning Guidelines:
-          projects <strong>≤ 50 Crore BDT</strong> fall under the jurisdiction of the <strong>Ministry of Planning (MOP)</strong>;
-          projects <strong>&gt; 50 Crore BDT</strong> require approval by the <strong>Executive Committee of the National Economic Council (ECNEC)</strong>.
+          projects <strong>≤ 50 Crore BDT</strong> fall under <strong>MOP</strong>;
+          projects <strong>&gt; 50 Crore BDT</strong> require approval by <strong>ECNEC</strong>.
         </p>
       </div>
 
       {/* Filter and Control Bar */}
-      <div className="bg-white dark:bg-slate-800 p-4 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 mr-1 flex items-center space-x-1">
             <Filter className="w-3.5 h-3.5" />
@@ -110,7 +187,7 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
             className={`text-xs px-3 py-1.5 rounded-lg font-medium transition ${
               authorityFilter === 'ALL'
                 ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
             }`}
           >
             All Authorities
@@ -144,9 +221,10 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="text-xs py-1.5 px-3 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            className="text-xs py-1.5 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-emerald-500"
           >
             <option value="Pending">Pending Review</option>
+            <option value="Under Review">Under Review</option>
             <option value="Approved">Approved</option>
             <option value="Rejected">Rejected</option>
             <option value="ALL">All Statuses</option>
@@ -154,54 +232,77 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
         </div>
       </div>
 
-      {actionSuccessMessage && (
-        <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-700 dark:text-emerald-300 flex items-center space-x-2 animate-fade-in">
-          <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
-          <span>{actionSuccessMessage}</span>
+      {actionMessage && (
+        <div
+          className={`p-4 rounded-xl border text-xs flex items-center space-x-2 animate-fade-in ${
+            actionMessage.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+              : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          {actionMessage.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+          )}
+          <span>{actionMessage.text}</span>
         </div>
       )}
 
       {/* Proposals List */}
       {loading ? (
-        <div className="p-12 text-center text-slate-400 text-sm bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700">
+        <div className="p-12 text-center text-slate-400 text-sm bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800">
           <div className="animate-spin w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full mx-auto mb-2"></div>
-          Loading pending DPP submissions...
+          Loading DPP submissions...
         </div>
       ) : proposals.length === 0 ? (
-        <div className="p-12 text-center text-slate-400 text-xs bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2">
+        <div className="p-12 text-center text-slate-400 text-xs bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
           <CheckCircle2 className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600" />
           <p>No proposals matching the current authority or status filter.</p>
         </div>
       ) : (
         <div className="space-y-3">
-          {proposals.map(prop => {
+          {proposals.map((prop) => {
             const isMop = prop.cost <= 50.0;
             const isActing = actionLoadingId === prop.proposal_id;
+            const canDecide = canApproveOrRejectProposal(user, prop.cost);
 
             return (
               <div
                 key={prop.proposal_id}
-                className="p-5 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition space-y-3"
+                className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm hover:shadow-md transition space-y-3"
               >
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-700/60 pb-3">
-                  <div className="flex items-center space-x-2">
-                    <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                       {prop.proposal_id}
                     </span>
-                    <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider ${
-                      isMop
-                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700'
-                        : 'bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 border border-purple-300 dark:border-purple-700'
-                    }`}>
-                      {isMop ? 'Authority: Minister for Planning (MOP)' : 'Authority: ECNEC (Cabinet Chaired)'}
+                    <span
+                      className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider ${
+                        isMop
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700'
+                          : 'bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 border border-purple-300 dark:border-purple-700'
+                      }`}
+                    >
+                      {isMop ? 'Authority: MOP (≤ 50 Cr)' : 'Authority: ECNEC (> 50 Cr)'}
                     </span>
-                    <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                      prop.status === 'Approved' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' :
-                      prop.status === 'Rejected' ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300' :
-                      'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
-                    }`}>
+                    <span
+                      className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                        prop.status === 'Approved'
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                          : prop.status === 'Rejected'
+                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                          : 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
+                      }`}
+                    >
                       {prop.status}
                     </span>
+                    {prop.rating_count ? (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300 flex items-center space-x-1">
+                        <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                        <span>{prop.average_rating} ({prop.rating_count})</span>
+                      </span>
+                    ) : null}
                   </div>
 
                   <span className="text-xs text-slate-400">
@@ -210,36 +311,40 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
                 </div>
 
                 {/* Official GOB DPP Pipeline Stage Stepper */}
-                <div className="py-2 px-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800">
+                <div className="py-2 px-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-800">
                   <div className="flex items-center justify-between text-[10px] text-slate-400 font-semibold mb-1">
                     <span className="text-slate-500 uppercase tracking-wider">GOB Statutory DPP Workflow:</span>
                     <span className="text-emerald-600 dark:text-emerald-400 font-bold">
-                      {prop.status === 'Approved' ? 'Stage 5/5: Included in ADP' : 'Stage 4/5: Pending Executive Approval'}
+                      {prop.status === 'Approved' ? 'Stage 5/5: Included in ADP' : 'Stage 4/5: Executive Scrutiny'}
                     </span>
                   </div>
                   <div className="grid grid-cols-5 gap-1.5 text-center text-[10px]">
                     <div className="p-1 rounded bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 font-medium">
-                      ✓ 1. DPP Formulated
+                      ✓ 1. Formulated
                     </div>
                     <div className="p-1 rounded bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 font-medium">
-                      ✓ 2. Ministry Scrutiny
+                      ✓ 2. Ministry Check
                     </div>
                     <div className="p-1 rounded bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 font-medium">
-                      ✓ 3. PEC Recommended
+                      ✓ 3. PEC Review
                     </div>
-                    <div className={`p-1 rounded font-bold ${
-                      prop.status === 'Approved' 
-                        ? 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300' 
-                        : 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300 ring-1 ring-amber-400'
-                    }`}>
-                      {prop.status === 'Approved' ? '✓' : '●'} 4. {prop.approving_authority} Approval
+                    <div
+                      className={`p-1 rounded font-bold ${
+                        prop.status === 'Approved'
+                          ? 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300 ring-1 ring-amber-400'
+                      }`}
+                    >
+                      {prop.status === 'Approved' ? '✓' : '●'} 4. {prop.approving_authority}
                     </div>
-                    <div className={`p-1 rounded font-medium ${
-                      prop.status === 'Approved' 
-                        ? 'bg-emerald-600 text-white font-bold' 
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-400'
-                    }`}>
-                      5. ADP Inclusion
+                    <div
+                      className={`p-1 rounded font-medium ${
+                        prop.status === 'Approved'
+                          ? 'bg-emerald-600 text-white font-bold'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      5. ADP Ready
                     </div>
                   </div>
                 </div>
@@ -279,75 +384,209 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
                   </div>
 
                   {/* RCPSP Timeframe Insight */}
-                  <div className="md:col-span-5 p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs space-y-1.5">
+                  <div className="md:col-span-5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 text-xs space-y-1.5">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
                       RCPSP Engine Scheduling Simulation
                     </span>
                     <div className="flex justify-between items-center text-xs">
                       <span className="text-slate-500">Suggested Start:</span>
-                      <strong className="text-slate-900 dark:text-white">{prop.suggested_start_date || 'Calculated on approval'}</strong>
+                      <strong className="text-slate-900 dark:text-white">
+                        {prop.suggested_start_date || 'Calculated on approval'}
+                      </strong>
                     </div>
                     <div className="flex justify-between items-center text-xs">
                       <span className="text-slate-500">Projected Completion:</span>
-                      <strong className="text-slate-900 dark:text-white">{prop.suggested_end_date || 'Per timespan'}</strong>
+                      <strong className="text-slate-900 dark:text-white">
+                        {prop.suggested_end_date || 'Per timespan'}
+                      </strong>
                     </div>
                     {prop.review_notes && (
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 italic pt-1 border-t border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 italic pt-1 border-t border-slate-200 dark:border-slate-700">
                         "{prop.review_notes}"
                       </p>
                     )}
                   </div>
                 </div>
 
-                {/* Inline Live Impact Preview */}
-                {prop.status === 'Pending' && (
-                  <div className="p-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-300/40 dark:border-emerald-800/40 text-xs space-y-1.5">
-                    <span className="font-bold text-[11px] uppercase tracking-wider text-emerald-800 dark:text-emerald-300 flex items-center space-x-1.5">
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                      <span>Live Citywide Impact Preview (If Approved):</span>
-                    </span>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-600 dark:text-slate-300 font-mono">
-                      <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                        <span className="text-slate-400 block text-[9px] uppercase">Citywide Makespan:</span>
-                        <strong className="text-emerald-600 dark:text-emerald-400">+0 Days (Optimal Slot)</strong>
-                      </div>
-                      <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                        <span className="text-slate-400 block text-[9px] uppercase">{prop.exec} Annual Spend:</span>
-                        <strong>+{(prop.cost / Math.max(1, prop.timespan)).toFixed(1)} Cr/Yr (Within Cap)</strong>
-                      </div>
-                      <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                        <span className="text-slate-400 block text-[9px] uppercase">{prop.location} Density:</span>
-                        <strong className="text-teal-600 dark:text-teal-400">Headroom Available (+1 Slot)</strong>
-                      </div>
+                {/* Action Footer (Role-Enforced) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center space-x-2">
+                    {onSelectProposal && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectProposal(prop)}
+                        className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition flex items-center space-x-1.5 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Inspect Dossier</span>
+                      </button>
+                    )}
+
+                    {allowEdit && onEditProposal && (
+                      <button
+                        type="button"
+                        onClick={() => onEditProposal(prop)}
+                        className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-indigo-500 text-slate-700 dark:text-slate-200 text-xs font-semibold transition flex items-center space-x-1.5 cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 text-indigo-500" />
+                        <span>Edit</span>
+                      </button>
+                    )}
+
+                    {allowDelete && (
+                      confirmDeleteId === prop.proposal_id ? (
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(prop.proposal_id)}
+                          disabled={isActing}
+                          className="px-3 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 cursor-pointer"
+                        >
+                          {isActing ? 'Deleting...' : 'Confirm Delete'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(prop.proposal_id)}
+                          disabled={isActing}
+                          className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-rose-500 text-rose-600 dark:text-rose-400 text-xs font-semibold transition flex items-center space-x-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete</span>
+                        </button>
+                      )
+                    )}
+                  </div>
+
+                  {/* Statutory Approval Buttons */}
+                  {(prop.status === 'Pending' || prop.status === 'Under Review') && (
+                    <div className="flex items-center space-x-2">
+                      {canDecide ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDecisionModal({
+                                proposal: prop,
+                                mode: 'reject',
+                                notes: 'Returned due to location saturation or budget allocation review.',
+                              })
+                            }
+                            disabled={isActing}
+                            className="px-4 py-2 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-rose-200 dark:border-rose-800 transition flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>Reject / Return</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDecisionModal({
+                                proposal: prop,
+                                mode: 'approve',
+                                notes: 'Approved per statutory DPP review standards.',
+                              })
+                            }
+                            disabled={isActing}
+                            className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition flex items-center space-x-1.5 shadow-sm disabled:opacity-50 cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Approve as {prop.approving_authority}</span>
+                          </button>
+                        </>
+                      ) : (
+                        <span className="text-[11px] font-medium px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center space-x-1">
+                          <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
+                          <span>Requires {prop.approving_authority} / Admin Jurisdiction</span>
+                        </span>
+                      )}
                     </div>
-                  </div>
-                )}
-
-                {/* Action Buttons for Pending Proposals */}
-                {prop.status === 'Pending' && (
-                  <div className="flex items-center justify-end space-x-3 pt-3 border-t border-slate-100 dark:border-slate-700/60">
-                    <button
-                      onClick={() => handleReject(prop)}
-                      disabled={isActing}
-                      className="px-4 py-2 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-rose-200 dark:border-rose-800 transition flex items-center space-x-1.5 disabled:opacity-50"
-                    >
-                      <XCircle className="w-3.5 h-3.5" />
-                      <span>Reject Proposal</span>
-                    </button>
-
-                    <button
-                      onClick={() => handleApprove(prop)}
-                      disabled={isActing}
-                      className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition flex items-center space-x-1.5 shadow-sm disabled:opacity-50"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{isActing ? 'Processing...' : `Approve as ${prop.approving_authority}`}</span>
-                    </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Clean React Modal for Approve / Reject Notes (replaces native browser prompt) */}
+      {decisionModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-fade-in"
+          onClick={() => setDecisionModal(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/70 dark:bg-slate-800/40">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                {decisionModal.mode === 'approve'
+                  ? `Confirm Approval (${decisionModal.proposal.approving_authority})`
+                  : 'Confirm Rejection / Return'}
+              </h3>
+              <button
+                onClick={() => setDecisionModal(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmDecision} className="p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+                <span className="font-mono text-[10px] text-slate-400 block">
+                  {decisionModal.proposal.proposal_id}
+                </span>
+                <strong className="text-slate-900 dark:text-white block mt-0.5">
+                  {decisionModal.proposal.name}
+                </strong>
+                <span className="text-[11px] text-slate-500">
+                  Cost: {decisionModal.proposal.cost} Cr Tk • {decisionModal.proposal.exec}
+                </span>
+              </div>
+
+              <div>
+                <label className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">
+                  {decisionModal.mode === 'approve' ? 'Official Approval Notes' : 'Rejection / Return Remarks'}
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  value={decisionModal.notes}
+                  onChange={(e) =>
+                    setDecisionModal({ ...decisionModal, notes: e.target.value })
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-center justify-end space-x-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDecisionModal(null)}
+                  className="px-4 py-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionLoadingId === decisionModal.proposal.proposal_id}
+                  className={`px-4 py-2 rounded-xl text-white font-semibold shadow-sm disabled:opacity-50 ${
+                    decisionModal.mode === 'approve'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-rose-600 hover:bg-rose-700'
+                  }`}
+                >
+                  {actionLoadingId === decisionModal.proposal.proposal_id
+                    ? 'Processing...'
+                    : decisionModal.mode === 'approve'
+                    ? 'Confirm Approve'
+                    : 'Confirm Reject'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

@@ -4,17 +4,25 @@ import {
   ArrowRight, Sparkles, CheckCircle2, Clock, Layers, ShieldCheck,
   AlertTriangle, Sun, Moon, Languages, UserCheck, RefreshCw, Command
 } from 'lucide-react';
-import { Project, Agency, ComponentItem } from '../types';
+import { Project, Agency, ComponentItem, Proposal, User } from '../types';
 import { useLanguage } from '../context/LanguageContext';
 import { useTheme } from '../context/ThemeContext';
+import {
+  isCitizenRole,
+  canAccessApprovalsPortal,
+  canAccessProgressDesk,
+} from '../utils/rbac';
 
 interface CommandPaletteProps {
   isOpen: boolean;
   onClose: () => void;
+  user?: User | null;
   projects: Project[];
+  proposals?: Proposal[];
   agencies: Agency[];
   components?: ComponentItem[];
   onSelectProject: (projectId: string) => void;
+  onSelectProposal?: (proposal: Proposal) => void;
   onSelectLocation?: (location: string) => void;
   onSelectAgency?: (agencyCode: string) => void;
   onNavigateTab?: (tab: string) => void;
@@ -24,7 +32,7 @@ interface CommandPaletteProps {
 
 interface PaletteActionItem {
   id: string;
-  type: 'action' | 'project' | 'agency' | 'location' | 'component';
+  type: 'action' | 'project' | 'proposal' | 'agency' | 'location' | 'component';
   title: string;
   subtitle: string;
   icon: React.ComponentType<{ className?: string }>;
@@ -36,10 +44,13 @@ interface PaletteActionItem {
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   isOpen,
   onClose,
+  user = null,
   projects = [],
+  proposals = [],
   agencies = [],
   components = [],
   onSelectProject,
+  onSelectProposal,
   onSelectLocation,
   onSelectAgency,
   onNavigateTab,
@@ -66,9 +77,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const q = query.toLowerCase().trim();
 
-  // Quick Action Items
+  // Quick Action Items (RBAC-filtered)
   const quickActions: PaletteActionItem[] = useMemo(() => {
-    return [
+    const citizenView = isCitizenRole(user);
+    const items: PaletteActionItem[] = [
       {
         id: 'act-map-2d',
         type: 'action',
@@ -98,17 +110,24 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'act-proposals',
         type: 'action',
-        title: isBn ? 'নতুন ডিপিপি প্রস্তাব তৈরি করুন' : 'Draft New DPP Proposal',
-        subtitle: isBn ? 'পরিকল্পনা কমিশনে ডিপিপি ও কম্পোনেন্ট জমা দিন' : 'Create new municipal project proposal & scheduling constraints',
+        title: citizenView
+          ? (isBn ? 'পৌর প্রস্তাবনা দেখুন ও রেটিং দিন' : 'Browse Municipal Proposals & Rate')
+          : (isBn ? 'নতুন ডিপিপি প্রস্তাব তৈরি করুন' : 'Draft New DPP Proposal'),
+        subtitle: citizenView
+          ? (isBn ? 'প্রস্তাবিত প্রকল্পসমূহের বিবরণ দেখুন এবং নাগরিক রেটিং দিন' : 'View public municipal proposals and submit single citizen rating')
+          : (isBn ? 'পরিকল্পনা কমিশনে ডিপিপি ও কম্পোনেন্ট জমা দিন' : 'Create new municipal project proposal & scheduling constraints'),
         icon: FileSpreadsheet,
-        badge: 'DPP',
+        badge: citizenView ? 'Public' : 'DPP',
         badgeColor: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300',
         handler: () => {
           onNavigateTab?.('proposals');
           onClose();
         },
       },
-      {
+    ];
+
+    if (canAccessApprovalsPortal(user)) {
+      items.push({
         id: 'act-approvals',
         type: 'action',
         title: isBn ? 'একনেক / পরিকল্পনা মন্ত্রণালয় অনুমোদন কিউ' : 'ECNEC / MOP Approvals Queue',
@@ -120,8 +139,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onNavigateTab?.('approvals');
           onClose();
         },
-      },
-      {
+      });
+    }
+
+    if (canAccessProgressDesk(user)) {
+      items.push({
         id: 'act-progress',
         type: 'action',
         title: isBn ? 'দপ্তর ফিল্ড অগ্রগতি ডেস্ক' : 'Agency Field Progress Desk',
@@ -133,7 +155,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onNavigateTab?.('progress');
           onClose();
         },
-      },
+      });
+    }
+
+    items.push(
       {
         id: 'act-ai',
         type: 'action',
@@ -198,9 +223,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onSyncRecalculate?.();
           onClose();
         },
-      },
-    ];
-  }, [isBn, isDark, onNavigateTab, onClose, onOpenQuickLogin, toggleLanguage, toggleTheme, onSyncRecalculate]);
+      }
+    );
+
+    return items;
+  }, [user, isBn, isDark, onNavigateTab, onClose, onOpenQuickLogin, toggleLanguage, toggleTheme, onSyncRecalculate]);
 
   // Search Results Compilation
   const searchResults: PaletteActionItem[] = useMemo(() => {
@@ -248,6 +275,45 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     });
 
+    // Filter Proposals
+    const matchedProposals = q
+      ? proposals.filter(pr =>
+          pr.name.toLowerCase().includes(q) ||
+          pr.proposal_id.toLowerCase().includes(q) ||
+          pr.location.toLowerCase().includes(q) ||
+          pr.exec.toLowerCase().includes(q) ||
+          pr.status.toLowerCase().includes(q)
+        ).slice(0, 5)
+      : proposals.slice(0, 2);
+
+    matchedProposals.forEach(pr => {
+      const avgText = pr.rating_count && pr.rating_count > 0
+        ? ` • ⭐ ${(pr.average_rating ?? 0).toFixed(1)} (${pr.rating_count})`
+        : '';
+      results.push({
+        id: `prop-${pr.proposal_id}`,
+        type: 'proposal',
+        title: pr.name,
+        subtitle: `${pr.proposal_id} • 📍 ${pr.location} • 🏛️ ${pr.exec} • 💰 ${formatCrTk(pr.cost)}${avgText}`,
+        icon: FileSpreadsheet,
+        badge: pr.status,
+        badgeColor:
+          pr.status === 'Approved'
+            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+            : pr.status === 'Rejected'
+            ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+            : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
+        handler: () => {
+          if (onSelectProposal) {
+            onSelectProposal(pr);
+          } else {
+            onNavigateTab?.('proposals');
+          }
+          onClose();
+        },
+      });
+    });
+
     // Filter Agencies
     const matchedAgencies = q
       ? agencies.filter(a => a.code.toLowerCase().includes(q) || a.name.toLowerCase().includes(q)).slice(0, 3)
@@ -263,8 +329,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         badge: 'Agency',
         badgeColor: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
         handler: () => {
-          onSelectAgency?.(a.code);
-          onNavigateTab?.('progress');
+          if (canAccessProgressDesk(user)) {
+            onSelectAgency?.(a.code);
+            onNavigateTab?.('progress');
+          } else {
+            onNavigateTab?.('proposals');
+          }
           onClose();
         },
       });
@@ -299,7 +369,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     return results;
-  }, [q, quickActions, projects, agencies, isBn, formatCrTk, onSelectProject, onNavigateTab, onClose, onSelectAgency, onSelectLocation]);
+  }, [q, quickActions, projects, proposals, agencies, user, isBn, formatCrTk, onSelectProject, onSelectProposal, onNavigateTab, onClose, onSelectAgency, onSelectLocation]);
 
   // Keyboard navigation listener (ArrowDown, ArrowUp, Enter, Escape)
   useEffect(() => {

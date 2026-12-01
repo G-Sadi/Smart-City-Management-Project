@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Navbar } from './components/Navbar';
 import { MapView } from './components/MapView';
 import { ProjectDetailModal } from './components/ProjectDetailModal';
@@ -9,27 +9,59 @@ import { AdminAuditConsole } from './components/AdminAuditConsole';
 import { AnalyticsDashboard } from './components/AnalyticsDashboard';
 import { AIAdvisorPanel } from './components/AIAdvisorPanel';
 import { QuickLoginModal } from './components/QuickLoginModal';
+import { ProposalDetailModal } from './components/ProposalDetailModal';
+import { ProposalEditModal } from './components/ProposalEditModal';
 import { ExecutiveKpiRibbon } from './components/ExecutiveKpiRibbon';
 import { CommandPalette } from './components/CommandPalette';
 import { JudgeStressTestDrawer } from './components/JudgeStressTestDrawer';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { RoleGuidedTour } from './components/common/RoleGuidedTour';
-import { Project, Agency, AnalyticsOverview, User, ComponentItem } from './types';
+import { Project, Proposal, Agency, AnalyticsOverview, User, ComponentItem } from './types';
 import { api, subscribeBackendStatus, checkBackendHealth, subscribeDBChanges } from './api';
-import { useTheme } from './context/ThemeContext';
+import {
+  canAccessApprovalsPortal,
+  canAccessProgressDesk,
+  canAccessAdminConsole,
+  canEditProposal,
+  isCitizenRole,
+} from './utils/rbac';
 import { LanguageProvider, useLanguage } from './context/LanguageContext';
 import { Sliders, CheckCircle2 } from 'lucide-react';
 
+function loadSavedUser(): User | null {
+  try {
+    const savedUser = localStorage.getItem('civicgrid_user') || localStorage.getItem('samurai_user');
+    if (savedUser) {
+      const parsed = JSON.parse(savedUser);
+      if (parsed && parsed.username && parsed.username !== 'guest') {
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function isTabAllowedForUser(tab: string, u: User | null): boolean {
+  if (tab === 'approvals') return canAccessApprovalsPortal(u);
+  if (tab === 'progress') return canAccessProgressDesk(u);
+  if (tab === 'admin') return canAccessAdminConsole(u);
+  return true;
+}
+
 function AppContent() {
-  const { isDark, toggleTheme } = useTheme();
   const { isBn, t } = useLanguage();
   const [activeTab, setActiveTab] = useState<string>('map');
   const [projects, setProjects] = useState<Project[]>([]);
+  const [proposals, setProposals] = useState<Proposal[]>([]);
   const [components, setComponents] = useState<ComponentItem[]>([]);
   const [agencies, setAgencies] = useState<Agency[]>([]);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<User | null>(loadSavedUser);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
+  const [editingProposal, setEditingProposal] = useState<Proposal | null>(null);
   const [isBackendConnected, setIsBackendConnected] = useState<boolean | null>(null);
 
   // Modals & UI states
@@ -39,6 +71,30 @@ function AppContent() {
   const [dbNotification, setDbNotification] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncSuccess, setSyncSuccess] = useState(false);
+
+  // Derived RBAC view state — guarantees zero flash of restricted views/modals across role switches
+  const resolvedActiveTab = isTabAllowedForUser(activeTab, user) ? activeTab : 'proposals';
+  const resolvedEditingProposal = editingProposal && canEditProposal(user) ? editingProposal : null;
+
+  // Main Data Loader
+  const loadCoreData = useCallback(async () => {
+    try {
+      const [projData, proposalData, agencyData, overviewData, compData] = await Promise.all([
+        api.getProjects(),
+        api.getProposals(),
+        api.getAgencies(),
+        api.getAnalyticsOverview(),
+        api.getComponents()
+      ]);
+      setProjects(projData);
+      setProposals(proposalData);
+      setAgencies(agencyData);
+      setOverview(overviewData);
+      setComponents(compData);
+    } catch (err) {
+      console.error('Error loading core dataset:', err);
+    }
+  }, []);
 
   // Global Ctrl+K / Cmd+K listener
   useEffect(() => {
@@ -60,21 +116,17 @@ function AppContent() {
       setTimeout(() => setDbNotification(null), 4500);
     });
     return () => unsub();
-  }, [isBn]);
+  }, [isBn, loadCoreData]);
 
-  // Load User from LocalStorage or fetch current user
+  // Verify current user session asynchronously
   useEffect(() => {
-    const savedUser = localStorage.getItem('civicgrid_user') || localStorage.getItem('samurai_user');
-    if (savedUser) {
-      try {
-        setUser(JSON.parse(savedUser));
-      } catch {
-        // ignore
-      }
-    }
     api.getMe()
       .then(u => {
-        if (u && u.username !== 'guest') setUser(u);
+        if (u && u.username && u.username !== 'guest') {
+          setUser(u);
+        } else {
+          setUser(null);
+        }
       })
       .catch(() => { });
   }, []);
@@ -88,27 +140,13 @@ function AppContent() {
     return () => unsub();
   }, []);
 
-  // Main Data Loader
-  const loadCoreData = async () => {
-    try {
-      const [projData, agencyData, overviewData, compData] = await Promise.all([
-        api.getProjects(),
-        api.getAgencies(),
-        api.getAnalyticsOverview(),
-        api.getComponents()
-      ]);
-      setProjects(projData);
-      setAgencies(agencyData);
-      setOverview(overviewData);
-      setComponents(compData);
-    } catch (err) {
-      console.error('Error loading core dataset:', err);
-    }
-  };
-
   useEffect(() => {
     loadCoreData();
-  }, []);
+  }, [user?.username, user?.role, loadCoreData]);
+
+  const handleNavigateTab = (tab: string) => {
+    setActiveTab(isTabAllowedForUser(tab, user) ? tab : 'proposals');
+  };
 
   // Manual "Sync & Recalculate DB" handler
   const handleSyncRecalculate = async () => {
@@ -130,8 +168,8 @@ function AppContent() {
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200 overflow-x-hidden max-w-full">
       {/* Sticky Navigation Bar */}
       <Navbar
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        activeTab={resolvedActiveTab}
+        setActiveTab={handleNavigateTab}
         user={user}
         onOpenQuickLogin={() => setIsQuickLoginOpen(true)}
         onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
@@ -147,7 +185,7 @@ function AppContent() {
         {/* Role-Specific Dismissible Guided Onboarding Banner */}
         <RoleGuidedTour
           user={user}
-          onNavigateTab={(tab) => setActiveTab(tab)}
+          onNavigateTab={handleNavigateTab}
         />
 
         {/* Executive Real-Time KPI Ribbon */}
@@ -158,7 +196,7 @@ function AppContent() {
 
         {/* Tab Views wrapped in Error Boundaries */}
         <ErrorBoundary fallbackMessage="Unable to load this view. Click below to recover.">
-          {activeTab === 'map' && (
+          {resolvedActiveTab === 'map' && (
             <MapView
               projects={projects}
               components={components}
@@ -167,7 +205,7 @@ function AppContent() {
             />
           )}
 
-          {activeTab === 'analytics' && (
+          {resolvedActiveTab === 'analytics' && (
             <AnalyticsDashboard
               overview={overview}
               agencies={agencies}
@@ -175,24 +213,43 @@ function AppContent() {
             />
           )}
 
-          {activeTab === 'proposals' && (
+          {resolvedActiveTab === 'proposals' && (
             <ProposalCreator
+              user={user}
+              proposals={proposals}
               agencies={agencies}
               onProposalCreated={() => {
                 loadCoreData();
-                setActiveTab('approvals');
+                if (!isCitizenRole(user)) {
+                  handleNavigateTab('proposals');
+                }
               }}
+              onProposalsChanged={loadCoreData}
+              onSelectProposal={(proposal) => setSelectedProposalId(proposal.proposal_id)}
+              onEditProposal={(proposal) => {
+                if (canEditProposal(user)) {
+                  setEditingProposal(proposal);
+                }
+              }}
+              onOpenQuickLogin={() => setIsQuickLoginOpen(true)}
             />
           )}
 
-          {activeTab === 'approvals' && (
+          {resolvedActiveTab === 'approvals' && (
             <ApprovingPortal
               user={user}
               onActionComplete={loadCoreData}
+              onSelectProposal={(proposal) => setSelectedProposalId(proposal.proposal_id)}
+              onEditProposal={(proposal) => {
+                if (canEditProposal(user)) {
+                  setEditingProposal(proposal);
+                }
+              }}
+              onRedirectToPublicProposals={() => handleNavigateTab('proposals')}
             />
           )}
 
-          {activeTab === 'progress' && (
+          {resolvedActiveTab === 'progress' && canAccessProgressDesk(user) && (
             <ProgressUpdateDesk
               user={user}
               projects={projects}
@@ -201,7 +258,7 @@ function AppContent() {
             />
           )}
 
-          {activeTab === 'admin' && (
+          {resolvedActiveTab === 'admin' && canAccessAdminConsole(user) && (
             <AdminAuditConsole
               agencies={agencies}
               onRefreshNeeded={loadCoreData}
@@ -209,13 +266,13 @@ function AppContent() {
             />
           )}
 
-          {activeTab === 'ai' && (
+          {resolvedActiveTab === 'ai' && (
             <AIAdvisorPanel
               projects={projects}
               agencies={agencies}
               overview={overview}
               onSelectProject={(id) => setSelectedProjectId(id)}
-              onNavigateTab={(tab) => setActiveTab(tab)}
+              onNavigateTab={handleNavigateTab}
               onOpenStressTest={() => setIsStressTestOpen(true)}
               onRecalculate={handleSyncRecalculate}
             />
@@ -230,16 +287,56 @@ function AppContent() {
         onRefreshNeeded={loadCoreData}
       />
 
+      {/* Proposal Detail & Single-Rating Modal */}
+      <ProposalDetailModal
+        proposalId={selectedProposalId}
+        initialProposal={proposals.find(p => p.proposal_id === selectedProposalId) || null}
+        user={user}
+        onClose={() => setSelectedProposalId(null)}
+        onEditProposal={(proposal) => {
+          if (canEditProposal(user)) {
+            setSelectedProposalId(null);
+            setEditingProposal(proposal);
+          }
+        }}
+        onProposalMutated={loadCoreData}
+        onOpenQuickLogin={() => setIsQuickLoginOpen(true)}
+      />
+
+      {/* Officer Proposal Edit Modal */}
+      <ProposalEditModal
+        isOpen={Boolean(resolvedEditingProposal)}
+        proposal={resolvedEditingProposal}
+        user={user}
+        agencies={agencies}
+        onClose={() => setEditingProposal(null)}
+        onUpdated={() => {
+          setEditingProposal(null);
+          loadCoreData();
+        }}
+      />
+
       {/* 1-Click Quick Demo Login Modal */}
       <QuickLoginModal
         isOpen={isQuickLoginOpen}
         onClose={() => setIsQuickLoginOpen(false)}
+        currentUser={user}
         onLoginSuccess={(u) => {
           setUser(u);
           // Smart redirect based on role
           if (u.role === 'ECNEC' || u.role === 'MOP') setActiveTab('approvals');
           else if (u.role === 'EXEC' || u.role?.startsWith('EXEC_')) setActiveTab('progress');
           else if (u.role === 'SYSADMIN') setActiveTab('admin');
+          else if (activeTab === 'approvals' || activeTab === 'progress' || activeTab === 'admin') {
+            setActiveTab('proposals');
+          }
+        }}
+        onLogout={() => {
+          setUser(null);
+          setEditingProposal(null);
+          if (activeTab === 'approvals' || activeTab === 'progress' || activeTab === 'admin') {
+            setActiveTab('proposals');
+          }
         }}
       />
 
@@ -247,16 +344,19 @@ function AppContent() {
       <CommandPalette
         isOpen={isCommandPaletteOpen}
         onClose={() => setIsCommandPaletteOpen(false)}
+        user={user}
         projects={projects}
+        proposals={proposals}
         agencies={agencies}
         components={components}
         onSelectProject={(id) => {
           setSelectedProjectId(id);
           setActiveTab('map');
         }}
+        onSelectProposal={(proposal) => setSelectedProposalId(proposal.proposal_id)}
         onSelectLocation={() => setActiveTab('map')}
-        onSelectAgency={() => setActiveTab('progress')}
-        onNavigateTab={(tab) => setActiveTab(tab)}
+        onSelectAgency={() => handleNavigateTab(canAccessProgressDesk(user) ? 'progress' : 'proposals')}
+        onNavigateTab={handleNavigateTab}
         onOpenQuickLogin={() => setIsQuickLoginOpen(true)}
         onSyncRecalculate={handleSyncRecalculate}
       />

@@ -21,7 +21,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import OAuth2PasswordBearer
 import jwt
-from sqlalchemy import create_engine, func, or_
+from sqlalchemy import create_engine, func, or_, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker, Session
 from pathlib import Path
 from dotenv import load_dotenv
@@ -32,13 +33,15 @@ load_dotenv(backend_dir / ".env")
 load_dotenv(root_dir / ".env")
 
 from models import (
-    Base, Agency, UserType, Constraint, Project, Proposal, Component, CitizenFeedback, IngestionAudit,
+    Base, Agency, UserType, Constraint, Project, Proposal, ProposalRating, Component, CitizenFeedback, IngestionAudit,
     CivicIssue, AuditLog
 )
 from schemas import (
     LoginRequest, TokenResponse, UserOut,
     ProjectOut, ProjectDetailOut, ProjectProgressUpdate,
-    ProposalOut, ProposalCreate, ProposalApproveRequest, ProposalRejectRequest, TimeframeSuggestionOut,
+    ProposalOut, ProposalCreate, ProposalUpdate, ProposalStatusUpdate,
+    ProposalRatingCreate, ProposalRatingOut,
+    ProposalApproveRequest, ProposalRejectRequest, TimeframeSuggestionOut,
     ComponentOut, ComponentProgressUpdate,
     AgencyOut, ConstraintOut, ConstraintCreate,
     CitizenFeedbackCreate, CitizenFeedbackOut,
@@ -84,6 +87,21 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 # Create tables
 Base.metadata.create_all(bind=engine)
 
+def ensure_schema_migrations():
+    """Safely add new columns to existing SQLite database tables without destructive reset."""
+    try:
+        with engine.begin() as conn:
+            if DATABASE_URL.startswith("sqlite"):
+                cols = [row[1] for row in conn.execute(text("PRAGMA table_info(proposals)")).fetchall()]
+                if "average_rating" not in cols:
+                    conn.execute(text("ALTER TABLE proposals ADD COLUMN average_rating FLOAT"))
+                if "rating_count" not in cols:
+                    conn.execute(text("ALTER TABLE proposals ADD COLUMN rating_count INTEGER DEFAULT 0"))
+    except Exception as ex:
+        logger.warning(f"Schema migration check warning: {ex}")
+
+ensure_schema_migrations()
+
 app = FastAPI(
     title="CivicGrid — Smart City Infrastructure Planning & Monitoring API",
     description="Backend API for CivicGrid Public Infrastructure Planning, RCPSP Scheduling & GIS Monitoring System",
@@ -116,15 +134,64 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
-def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> Optional[Dict[str, Any]]:
+def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> Dict[str, Any]:
     if not token:
-        # Default public guest access
-        return {"username": "guest", "role": "APP", "committee": "Citizen Public User", "agency": None}
+        # Unauthenticated public guest session (strictly read-only, cannot mutate or vote)
+        return {"user_id": "guest", "username": "guest", "role": "APP", "committee": "Guest Public User", "agency": None, "authenticated": False}
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        uname = str(payload.get("username") or "").strip()
+        if not uname or uname.lower() == "guest":
+            return {"user_id": "guest", "username": "guest", "role": "APP", "committee": "Guest Public User", "agency": None, "authenticated": False}
+        if not payload.get("user_id"):
+            payload["user_id"] = uname.lower()
+        payload["authenticated"] = True
         return payload
     except Exception:
-        return {"username": "guest", "role": "APP", "committee": "Citizen Public User", "agency": None}
+        return {"user_id": "guest", "username": "guest", "role": "APP", "committee": "Guest Public User", "agency": None, "authenticated": False}
+
+def is_authenticated_user(user: Optional[Dict[str, Any]]) -> bool:
+    return bool(
+        user
+        and user.get("authenticated", False)
+        and user.get("username")
+        and user.get("username") != "guest"
+    )
+
+def require_authenticated_user(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if not is_authenticated_user(user):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Please select or sign in to an active account."
+        )
+    return user
+
+def require_proposal_manager(user: Dict[str, Any] = Depends(require_authenticated_user)) -> Dict[str, Any]:
+    role = (user.get("role") or "APP").upper()
+    if role not in ("SYSADMIN", "EXEC"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Proposal creation, editing, and deletion require SYSADMIN or Executing Agency (LGD/EXEC) role."
+        )
+    return user
+
+def require_proposal_approver(user: Dict[str, Any] = Depends(require_authenticated_user)) -> Dict[str, Any]:
+    role = (user.get("role") or "APP").upper()
+    if role not in ("SYSADMIN", "ECNEC", "MOP"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Statutory approval/rejection requires SYSADMIN, ECNEC, or MOP authority."
+        )
+    return user
+
+def require_proposal_status_manager(user: Dict[str, Any] = Depends(require_authenticated_user)) -> Dict[str, Any]:
+    role = (user.get("role") or "APP").upper()
+    if role not in ("SYSADMIN", "EXEC", "ECNEC", "MOP"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Citizen accounts are strictly read-only and cannot modify proposal status."
+        )
+    return user
 
 class DBWatcherHandler(FileSystemEventHandler):
     last_trigger = 0.0
@@ -201,24 +268,28 @@ def shutdown_event():
 
 # ----------------- Auth Endpoints -----------------
 DEMO_USERS = {
-    "admin": {"username": "admin", "role": "SYSADMIN", "committee": "System Admin", "agency": None},
-    "ecnec_officer": {"username": "ecnec_officer", "role": "ECNEC", "committee": "Executive Committee of the National Economic Council", "agency": None},
-    "mop_officer": {"username": "mop_officer", "role": "MOP", "committee": "Ministry of Planning", "agency": None},
-    "lgd_officer": {"username": "lgd_officer", "role": "EXEC", "committee": "Local Government Division", "agency": "LGD"},
-    "moedu_officer": {"username": "moedu_officer", "role": "EXEC", "committee": "Ministry of Education", "agency": "MOEDU"},
-    "pwd_officer": {"username": "pwd_officer", "role": "EXEC", "committee": "Bangladesh Public Works Department", "agency": "PWD"},
-    "citizen": {"username": "citizen", "role": "APP", "committee": "Citizen Application User", "agency": None},
+    "admin": {"user_id": "admin", "username": "admin", "role": "SYSADMIN", "committee": "System Admin", "agency": None},
+    "ecnec_officer": {"user_id": "ecnec_officer", "username": "ecnec_officer", "role": "ECNEC", "committee": "Executive Committee of the National Economic Council", "agency": None},
+    "mop_officer": {"user_id": "mop_officer", "username": "mop_officer", "role": "MOP", "committee": "Ministry of Planning", "agency": None},
+    "lgd_officer": {"user_id": "lgd_officer", "username": "lgd_officer", "role": "EXEC", "committee": "Local Government Division", "agency": "LGD"},
+    "moedu_officer": {"user_id": "moedu_officer", "username": "moedu_officer", "role": "EXEC", "committee": "Ministry of Education", "agency": "MOEDU"},
+    "pwd_officer": {"user_id": "pwd_officer", "username": "pwd_officer", "role": "EXEC", "committee": "Bangladesh Public Works Department", "agency": "PWD"},
+    "citizen": {"user_id": "citizen", "username": "citizen", "role": "APP", "committee": "Citizen A (Public User)", "agency": None},
+    "citizen_b": {"user_id": "citizen_b", "username": "citizen_b", "role": "APP", "committee": "Citizen B (Public User)", "agency": None},
 }
 
 @app.post("/api/auth/login", response_model=TokenResponse)
 def login(creds: LoginRequest):
     uname = creds.username.lower().strip()
+    if not uname or uname == "guest":
+        raise HTTPException(status_code=400, detail="Valid username is required")
     user_info = DEMO_USERS.get(uname)
     if not user_info:
         # Fallback dynamic user
         role = creds.role or "APP"
         user_info = {
-            "username": creds.username,
+            "user_id": uname,
+            "username": creds.username.strip(),
             "role": role,
             "committee": f"{role} User Group",
             "agency": creds.agency
@@ -232,7 +303,7 @@ def login(creds: LoginRequest):
     )
 
 @app.post("/api/auth/quick-login", response_model=TokenResponse)
-def quick_login(role_type: str = Query(..., description="SYSADMIN, ECNEC, MOP, EXEC_LGD, EXEC_MOEDU, EXEC_PWD, APP")):
+def quick_login(role_type: str = Query(..., description="SYSADMIN, ECNEC, MOP, EXEC_LGD, EXEC_MOEDU, EXEC_PWD, APP, CITIZEN_A, CITIZEN_B")):
     role_map = {
         "SYSADMIN": "admin",
         "ECNEC": "ecnec_officer",
@@ -241,7 +312,9 @@ def quick_login(role_type: str = Query(..., description="SYSADMIN, ECNEC, MOP, E
         "EXEC_MOEDU": "moedu_officer",
         "EXEC_PWD": "pwd_officer",
         "APP": "citizen",
-        "CITIZEN": "citizen"
+        "CITIZEN": "citizen",
+        "CITIZEN_A": "citizen",
+        "CITIZEN_B": "citizen_b",
     }
     user_key = role_map.get(role_type, "citizen")
     user_info = DEMO_USERS.get(user_key)
@@ -255,6 +328,7 @@ def quick_login(role_type: str = Query(..., description="SYSADMIN, ECNEC, MOP, E
 @app.get("/api/auth/me", response_model=UserOut)
 def get_me(user: Dict[str, Any] = Depends(get_current_user)):
     return UserOut(
+        user_id=user.get("user_id", user.get("username", "guest")),
         username=user.get("username", "guest"),
         role=user.get("role", "APP"),
         committee=user.get("committee"),
@@ -427,11 +501,90 @@ def submit_citizen_feedback(
     return CitizenFeedbackOut.model_validate(fb)
 
 # ----------------- Proposals Endpoints -----------------
+def _get_proposal_rating_summary(db: Session, proposal_id: str, current_user: Optional[Dict[str, Any]] = None):
+    agg = db.query(
+        func.avg(ProposalRating.rating),
+        func.count(ProposalRating.id)
+    ).filter(ProposalRating.proposal_id == proposal_id).first()
+    avg_r = round(float(agg[0]), 2) if agg and agg[0] is not None else None
+    r_cnt = int(agg[1]) if agg else 0
+
+    user_rating = None
+    if is_authenticated_user(current_user):
+        uid = current_user.get("user_id") or current_user.get("username")
+        existing = db.query(ProposalRating).filter_by(proposal_id=proposal_id, user_id=uid).first()
+        if existing:
+            user_rating = existing.rating
+    return avg_r, r_cnt, user_rating
+
+def _serialize_proposal(prop: Proposal, db: Session, current_user: Optional[Dict[str, Any]] = None) -> ProposalOut:
+    comps = db.query(Component).filter_by(proposal_id=prop.proposal_id).all()
+    avg_r, r_cnt, u_rating = _get_proposal_rating_summary(db, prop.proposal_id, current_user)
+    return ProposalOut(
+        proposal_id=prop.proposal_id,
+        name=prop.name,
+        location=prop.location,
+        latitude=prop.latitude,
+        longitude=prop.longitude,
+        exec=prop.exec,
+        cost=prop.cost,
+        timespan=prop.timespan,
+        goal=prop.goal,
+        proposal_date=prop.proposal_date,
+        status=prop.status,
+        approving_authority=prop.approving_authority,
+        suggested_start_date=prop.suggested_start_date,
+        suggested_end_date=prop.suggested_end_date,
+        review_notes=prop.review_notes,
+        components=[ComponentOut.model_validate(c) for c in comps],
+        average_rating=avg_r,
+        rating_count=r_cnt,
+        user_rating=u_rating
+    )
+
+def _transition_proposal_to_project(prop: Proposal, db: Session, approved_start_date: Optional[date] = None) -> str:
+    """Converts an approved proposal to an active project and cascades RCPSP recalculation."""
+    new_pid = prop.proposal_id.replace("prop", "proj")
+    if new_pid == prop.proposal_id:
+        new_pid = f"proj_{prop.proposal_id}"
+    start_d = approved_start_date or prop.suggested_start_date or date.today()
+    planned_end = prop.suggested_end_date or (start_d + timedelta(days=prop.timespan * 365))
+
+    existing_proj = db.query(Project).filter_by(project_id=new_pid).first()
+    if not existing_proj:
+        proj = Project(
+            project_id=new_pid,
+            name=prop.name,
+            location=prop.location,
+            latitude=prop.latitude,
+            longitude=prop.longitude,
+            exec=prop.exec,
+            cost=prop.cost,
+            timespan=prop.timespan,
+            goal=prop.goal,
+            start_date=start_d,
+            completion=0.0,
+            actual_cost=0.0,
+            planned_end_date=planned_end,
+            projected_end_date=planned_end,
+            status="Approved"
+        )
+        db.add(proj)
+
+        comps = db.query(Component).filter_by(proposal_id=prop.proposal_id).all()
+        for c in comps:
+            c.project_id = new_pid
+            c.status = "Approved"
+    return new_pid
+
 @app.get("/api/proposals", response_model=List[ProposalOut])
 def list_proposals(
     authority: Optional[str] = None,  # 'ECNEC' or 'MOP'
     agency: Optional[str] = None,
     status_filter: Optional[str] = Query(None, alias="status"),
+    search: Optional[str] = None,
+    location: Optional[str] = None,
+    current_user: Dict[str, Any] = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     query = db.query(Proposal)
@@ -441,31 +594,74 @@ def list_proposals(
         query = query.filter(Proposal.exec == agency)
     if status_filter:
         query = query.filter(Proposal.status == status_filter)
+    if location:
+        query = query.filter(Proposal.location.ilike(f"%{location}%"))
+    if search:
+        s = f"%{search}%"
+        query = query.filter(or_(Proposal.name.ilike(s), Proposal.proposal_id.ilike(s), Proposal.location.ilike(s), Proposal.exec.ilike(s)))
 
     proposals = query.order_by(Proposal.proposal_date.desc()).all()
+
+    # Batch load components and ratings in O(1) SQL queries
+    all_comps = db.query(Component).filter(Component.proposal_id.isnot(None)).all()
+    comps_by_prop: Dict[str, List[Component]] = {}
+    for c in all_comps:
+        if c.proposal_id:
+            comps_by_prop.setdefault(c.proposal_id, []).append(c)
+
+    rating_aggs = db.query(
+        ProposalRating.proposal_id,
+        func.avg(ProposalRating.rating),
+        func.count(ProposalRating.id)
+    ).group_by(ProposalRating.proposal_id).all()
+    agg_map: Dict[str, tuple] = {
+        row[0]: (round(float(row[1]), 2) if row[1] is not None else None, int(row[2]))
+        for row in rating_aggs
+    }
+
+    user_rating_map: Dict[str, int] = {}
+    if is_authenticated_user(current_user):
+        uid = current_user.get("user_id") or current_user.get("username")
+        u_rows = db.query(ProposalRating.proposal_id, ProposalRating.rating).filter(ProposalRating.user_id == uid).all()
+        user_rating_map = {row[0]: row[1] for row in u_rows}
+
     results = []
     for p in proposals:
-        comps = db.query(Component).filter_by(proposal_id=p.proposal_id).all()
-        p_dict = {
-            "proposal_id": p.proposal_id,
-            "name": p.name,
-            "location": p.location,
-            "latitude": p.latitude,
-            "longitude": p.longitude,
-            "exec": p.exec,
-            "cost": p.cost,
-            "timespan": p.timespan,
-            "goal": p.goal,
-            "proposal_date": p.proposal_date,
-            "status": p.status,
-            "approving_authority": p.approving_authority,
-            "suggested_start_date": p.suggested_start_date,
-            "suggested_end_date": p.suggested_end_date,
-            "review_notes": p.review_notes,
-            "components": [ComponentOut.model_validate(c) for c in comps]
-        }
-        results.append(ProposalOut(**p_dict))
+        comps = comps_by_prop.get(p.proposal_id, [])
+        avg_r, r_cnt = agg_map.get(p.proposal_id, (None, 0))
+        results.append(ProposalOut(
+            proposal_id=p.proposal_id,
+            name=p.name,
+            location=p.location,
+            latitude=p.latitude,
+            longitude=p.longitude,
+            exec=p.exec,
+            cost=p.cost,
+            timespan=p.timespan,
+            goal=p.goal,
+            proposal_date=p.proposal_date,
+            status=p.status,
+            approving_authority=p.approving_authority,
+            suggested_start_date=p.suggested_start_date,
+            suggested_end_date=p.suggested_end_date,
+            review_notes=p.review_notes,
+            components=[ComponentOut.model_validate(c) for c in comps],
+            average_rating=avg_r,
+            rating_count=r_cnt,
+            user_rating=user_rating_map.get(p.proposal_id)
+        ))
     return results
+
+@app.get("/api/proposals/{proposal_id}", response_model=ProposalOut)
+def get_proposal_detail(
+    proposal_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    prop = db.query(Proposal).filter_by(proposal_id=proposal_id).first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    return _serialize_proposal(prop, db, current_user)
 
 @app.post("/api/proposals/suggest-timeframe", response_model=TimeframeSuggestionOut)
 def suggest_timeframe(
@@ -490,18 +686,15 @@ def suggest_timeframe(
 @app.post("/api/proposals", response_model=ProposalOut)
 def create_proposal(
     prop_in: ProposalCreate,
+    user: Dict[str, Any] = Depends(require_proposal_manager),
     db: Session = Depends(get_db)
 ):
-    import uuid
-    # Generate unique proposal id
     new_id = f"prop_{uuid.uuid4().hex[:8]}"
     while db.query(Proposal).filter_by(proposal_id=new_id).first():
         new_id = f"prop_{uuid.uuid4().hex[:8]}"
 
-    # Determine authority
     auth = "MOP" if prop_in.cost <= 50.0 else "ECNEC"
 
-    # Compute suggested timeframe
     scheduler = RCPSPScheduler(db)
     tf = scheduler.suggest_optimal_timeframe(
         cost=prop_in.cost,
@@ -525,18 +718,18 @@ def create_proposal(
         approving_authority=auth,
         suggested_start_date=tf["optimal_start_date"],
         suggested_end_date=tf["optimal_end_date"],
-        review_notes=f"Auto-analyzed optimal start: {tf['optimal_start_date']}. {tf['earliest_available_slot_reason']}"
+        review_notes=f"Auto-analyzed optimal start: {tf['optimal_start_date']}. {tf['earliest_available_slot_reason']}",
+        average_rating=None,
+        rating_count=0
     )
     db.add(prop)
     db.commit()
 
-    # Create components with guaranteed unique IDs
     comp_inputs = prop_in.components or [
         {"component_type": "goods", "budget_ratio": 0.4, "depends_on": None},
         {"component_type": "works", "budget_ratio": 0.6, "depends_on": None}
     ]
 
-    created_comps = []
     for c_in in comp_inputs:
         cid = f"comp_{uuid.uuid4().hex[:8]}"
         while db.query(Component).filter_by(component_id=cid).first():
@@ -555,80 +748,259 @@ def create_proposal(
             status="Pending"
         )
         db.add(comp)
-        created_comps.append(comp)
 
     db.commit()
-
-    return ProposalOut(
-        proposal_id=prop.proposal_id,
-        name=prop.name,
-        location=prop.location,
-        latitude=prop.latitude,
-        longitude=prop.longitude,
-        exec=prop.exec,
-        cost=prop.cost,
-        timespan=prop.timespan,
-        goal=prop.goal,
-        proposal_date=prop.proposal_date,
-        status=prop.status,
-        approving_authority=prop.approving_authority,
-        suggested_start_date=prop.suggested_start_date,
-        suggested_end_date=prop.suggested_end_date,
-        review_notes=prop.review_notes,
-        components=[ComponentOut.model_validate(c) for c in created_comps]
+    append_audit_log(
+        db,
+        action="PROPOSAL_CREATED",
+        actor=user.get("username", "officer"),
+        details=f"Created proposal {new_id} ({prop.name}, {prop.cost} Cr Tk, exec={prop.exec})"
     )
+    db.refresh(prop)
+    return _serialize_proposal(prop, db, user)
 
-@app.post("/api/proposals/{proposal_id}/approve", response_model=Dict[str, Any])
-def approve_proposal(
+@app.put("/api/proposals/{proposal_id}", response_model=ProposalOut)
+def update_proposal(
     proposal_id: str,
-    req: ProposalApproveRequest,
+    prop_in: ProposalUpdate,
+    user: Dict[str, Any] = Depends(require_proposal_manager),
     db: Session = Depends(get_db)
 ):
     prop = db.query(Proposal).filter_by(proposal_id=proposal_id).first()
     if not prop:
         raise HTTPException(status_code=404, detail="Proposal not found")
 
+    role = (user.get("role") or "APP").upper()
+    schedule_dirty = False
+
+    if prop_in.name is not None:
+        prop.name = prop_in.name.strip() or prop.name
+    if prop_in.location is not None and prop_in.location != prop.location:
+        prop.location = prop_in.location
+        schedule_dirty = True
+    if prop_in.latitude is not None:
+        prop.latitude = prop_in.latitude
+    if prop_in.longitude is not None:
+        prop.longitude = prop_in.longitude
+    if prop_in.exec is not None and prop_in.exec != prop.exec:
+        prop.exec = prop_in.exec
+        schedule_dirty = True
+    if prop_in.cost is not None and prop_in.cost != prop.cost:
+        prop.cost = prop_in.cost
+        prop.approving_authority = "MOP" if prop.cost <= 50.0 else "ECNEC"
+        schedule_dirty = True
+    if prop_in.timespan is not None and prop_in.timespan != prop.timespan:
+        prop.timespan = prop_in.timespan
+        schedule_dirty = True
+    if prop_in.goal is not None:
+        prop.goal = prop_in.goal
+    if prop_in.review_notes is not None:
+        prop.review_notes = prop_in.review_notes
+
+    if prop_in.status is not None and prop_in.status != prop.status:
+        if prop_in.status in ("Approved", "Rejected") and role != "SYSADMIN":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only SYSADMIN or designated MOP/ECNEC approving authorities can set Approved or Rejected status."
+            )
+        prop.status = prop_in.status
+
+    if schedule_dirty:
+        scheduler = RCPSPScheduler(db)
+        tf = scheduler.suggest_optimal_timeframe(
+            cost=prop.cost,
+            timespan_years=prop.timespan,
+            exec_agency=prop.exec,
+            location=prop.location
+        )
+        prop.suggested_start_date = tf["optimal_start_date"]
+        prop.suggested_end_date = tf["optimal_end_date"]
+
+        comps = db.query(Component).filter_by(proposal_id=prop.proposal_id).all()
+        for c in comps:
+            c.ececuting_agency = prop.exec
+            c.allocated_cost = round(prop.cost * (c.budget_ratio or 0.5), 4)
+
+    db.commit()
+    append_audit_log(
+        db,
+        action="PROPOSAL_UPDATED",
+        actor=user.get("username", "officer"),
+        details=f"Updated proposal {proposal_id} ({prop.name}, {prop.cost} Cr Tk, status={prop.status})"
+    )
+    db.refresh(prop)
+    return _serialize_proposal(prop, db, user)
+
+@app.patch("/api/proposals/{proposal_id}/status", response_model=ProposalOut)
+def update_proposal_status(
+    proposal_id: str,
+    status_in: ProposalStatusUpdate,
+    user: Dict[str, Any] = Depends(require_proposal_status_manager),
+    db: Session = Depends(get_db)
+):
+    prop = db.query(Proposal).filter_by(proposal_id=proposal_id).first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    role = (user.get("role") or "APP").upper()
+    valid_statuses = {"Pending", "Under Review", "Revision Requested", "Approved", "Rejected", "Withdrawn"}
+    if status_in.status not in valid_statuses:
+        raise HTTPException(status_code=400, detail=f"Invalid status '{status_in.status}'. Allowed: {', '.join(sorted(valid_statuses))}")
+
+    if status_in.status in ("Approved", "Rejected"):
+        if role not in ("SYSADMIN", "ECNEC", "MOP"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Only SYSADMIN, ECNEC, or MOP can approve or reject proposals."
+            )
+        if role == "MOP" and prop.cost > 50.0:
+            raise HTTPException(status_code=403, detail="MOP jurisdiction is limited to proposals <= 50 Cr Tk.")
+        if role == "ECNEC" and prop.cost <= 50.0:
+            raise HTTPException(status_code=403, detail="ECNEC jurisdiction applies to proposals > 50 Cr Tk.")
+
+    prop.status = status_in.status
+    if status_in.review_notes is not None:
+        prop.review_notes = status_in.review_notes
+
+    if status_in.status == "Approved":
+        prop.approved_at = datetime.utcnow()
+        _transition_proposal_to_project(prop, db)
+
+    db.commit()
+
+    if status_in.status == "Approved":
+        RCPSPScheduler(db).recalculate_all_schedules()
+
+    append_audit_log(
+        db,
+        action="PROPOSAL_STATUS_UPDATED",
+        actor=user.get("username", "officer"),
+        details=f"Changed proposal {proposal_id} status to {status_in.status}"
+    )
+    db.refresh(prop)
+    return _serialize_proposal(prop, db, user)
+
+@app.delete("/api/proposals/{proposal_id}", response_model=Dict[str, Any])
+def delete_proposal(
+    proposal_id: str,
+    user: Dict[str, Any] = Depends(require_proposal_manager),
+    db: Session = Depends(get_db)
+):
+    prop = db.query(Proposal).filter_by(proposal_id=proposal_id).first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    prop_name = prop.name
+    db.delete(prop)
+    db.commit()
+
+    append_audit_log(
+        db,
+        action="PROPOSAL_DELETED",
+        actor=user.get("username", "officer"),
+        details=f"Deleted proposal {proposal_id} ({prop_name})"
+    )
+    return {"message": f"Proposal {proposal_id} deleted successfully.", "proposal_id": proposal_id}
+
+@app.post("/api/proposals/{proposal_id}/ratings", response_model=ProposalRatingOut)
+def rate_proposal(
+    proposal_id: str,
+    rating_in: ProposalRatingCreate,
+    user: Dict[str, Any] = Depends(require_authenticated_user),
+    db: Session = Depends(get_db)
+):
+    prop = db.query(Proposal).filter_by(proposal_id=proposal_id).first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    uid = str(user.get("user_id") or user.get("username") or "").strip().lower()
+    uname = str(user.get("username") or uid).strip()
+    if not uid or uid == "guest":
+        raise HTTPException(status_code=401, detail="Authentication required to submit a proposal rating.")
+
+    existing = db.query(ProposalRating).filter_by(proposal_id=proposal_id, user_id=uid).first()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You have already rated this proposal. Only one rating per person is permitted."
+        )
+
+    new_rating = ProposalRating(
+        proposal_id=proposal_id,
+        user_id=uid,
+        username=uname,
+        rating=rating_in.rating,
+        comment=rating_in.comment.strip() if rating_in.comment else None
+    )
+    db.add(new_rating)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You have already rated this proposal. Only one rating per person is permitted."
+        )
+
+    # Atomic server-side aggregation from unique ratings table
+    agg = db.query(
+        func.avg(ProposalRating.rating),
+        func.count(ProposalRating.id)
+    ).filter(ProposalRating.proposal_id == proposal_id).first()
+    avg_r = round(float(agg[0]), 2) if agg and agg[0] is not None else float(rating_in.rating)
+    r_cnt = int(agg[1]) if agg else 1
+
+    prop.average_rating = avg_r
+    prop.rating_count = r_cnt
+    db.commit()
+    db.refresh(new_rating)
+
+    return ProposalRatingOut(
+        proposal_id=proposal_id,
+        user_id=uid,
+        username=uname,
+        rating=new_rating.rating,
+        comment=new_rating.comment,
+        average_rating=avg_r,
+        rating_count=r_cnt,
+        user_rating=new_rating.rating,
+        created_at=new_rating.created_at
+    )
+
+@app.post("/api/proposals/{proposal_id}/approve", response_model=Dict[str, Any])
+def approve_proposal(
+    proposal_id: str,
+    req: ProposalApproveRequest,
+    user: Dict[str, Any] = Depends(require_proposal_approver),
+    db: Session = Depends(get_db)
+):
+    prop = db.query(Proposal).filter_by(proposal_id=proposal_id).first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    role = (user.get("role") or "APP").upper()
+    if role == "MOP" and prop.cost > 50.0:
+        raise HTTPException(status_code=403, detail="MOP jurisdiction is limited to proposals <= 50 Cr Tk. Requires ECNEC.")
+    if role == "ECNEC" and prop.cost <= 50.0:
+        raise HTTPException(status_code=403, detail="ECNEC jurisdiction applies to proposals > 50 Cr Tk. Delegated to MOP.")
+
     prop.status = "Approved"
     prop.approved_at = datetime.utcnow()
     prop.review_notes = req.review_notes
 
-    # Convert Proposal to active Project
-    new_pid = prop.proposal_id.replace("prop", "proj")
-    start_d = req.approved_start_date or prop.suggested_start_date or date.today()
-    planned_end = prop.suggested_end_date or (start_d + timedelta(days=prop.timespan * 365))
-
-    existing_proj = db.query(Project).filter_by(project_id=new_pid).first()
-    if not existing_proj:
-        proj = Project(
-            project_id=new_pid,
-            name=prop.name,
-            location=prop.location,
-            latitude=prop.latitude,
-            longitude=prop.longitude,
-            exec=prop.exec,
-            cost=prop.cost,
-            timespan=prop.timespan,
-            goal=prop.goal,
-            start_date=start_d,
-            completion=0.0,
-            actual_cost=0.0,
-            planned_end_date=planned_end,
-            projected_end_date=planned_end,
-            status="Approved"
-        )
-        db.add(proj)
-
-        # Move components
-        comps = db.query(Component).filter_by(proposal_id=prop.proposal_id).all()
-        for c in comps:
-            c.project_id = new_pid
-            c.status = "Approved"
-
+    new_pid = _transition_proposal_to_project(prop, db, req.approved_start_date)
     db.commit()
 
     # Recalculate schedule
     scheduler = RCPSPScheduler(db)
     recalc = scheduler.recalculate_all_schedules()
+
+    append_audit_log(
+        db,
+        action="PROPOSAL_APPROVED",
+        actor=user.get("username", role),
+        details=f"Approved proposal {proposal_id} -> project {new_pid} ({prop.cost} Cr Tk)"
+    )
 
     return {
         "message": f"Proposal {proposal_id} approved successfully and transitioned to project {new_pid}.",
@@ -640,15 +1012,30 @@ def approve_proposal(
 def reject_proposal(
     proposal_id: str,
     req: ProposalRejectRequest,
+    user: Dict[str, Any] = Depends(require_proposal_approver),
     db: Session = Depends(get_db)
 ):
     prop = db.query(Proposal).filter_by(proposal_id=proposal_id).first()
     if not prop:
         raise HTTPException(status_code=404, detail="Proposal not found")
 
+    role = (user.get("role") or "APP").upper()
+    if role == "MOP" and prop.cost > 50.0:
+        raise HTTPException(status_code=403, detail="MOP jurisdiction is limited to proposals <= 50 Cr Tk. Requires ECNEC.")
+    if role == "ECNEC" and prop.cost <= 50.0:
+        raise HTTPException(status_code=403, detail="ECNEC jurisdiction applies to proposals > 50 Cr Tk. Delegated to MOP.")
+
     prop.status = "Rejected"
     prop.review_notes = req.rejection_reason
     db.commit()
+
+    append_audit_log(
+        db,
+        action="PROPOSAL_REJECTED",
+        actor=user.get("username", role),
+        details=f"Rejected proposal {proposal_id}: {req.rejection_reason}"
+    )
+
     return {"message": f"Proposal {proposal_id} rejected.", "reason": req.rejection_reason}
 
 # ----------------- Components Endpoints -----------------

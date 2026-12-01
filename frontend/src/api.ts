@@ -1,5 +1,6 @@
 import {
-  Project, ProjectDetail, Proposal, ComponentItem, Agency,
+  Project, ProjectDetail, Proposal, ProposalUpdateInput, ProposalRatingResponse,
+  ComponentItem, Agency,
   ConstraintItem, IngestionAudit, AnalyticsOverview,
   PlannedVsProjectedSeries, LocationDistribution,
   AIAdvisorResponse, AIStatusResponse, TimeframeSuggestion, User,
@@ -81,6 +82,15 @@ export async function checkBackendHealth(): Promise<boolean> {
   }
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 function getAuthHeader(): Record<string, string> {
   const token = localStorage.getItem('civicgrid_token') || localStorage.getItem('samurai_token');
   return token ? { Authorization: `Bearer ${token}` } : {};
@@ -106,10 +116,14 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     } catch {
       // ignore
     }
-    throw new Error(errMsg);
+    throw new ApiError(errMsg, res.status);
   }
 
   return res.json() as Promise<T>;
+}
+
+function isClientRejection(err: unknown): boolean {
+  return err instanceof ApiError && err.status >= 400 && err.status < 500;
 }
 
 export const api = {
@@ -134,13 +148,15 @@ export const api = {
 
     // Fallback in-browser quick login
     const roleMap: Record<string, User> = {
-      SYSADMIN: { username: 'admin', role: 'SYSADMIN', committee: 'System Admin' },
-      ECNEC: { username: 'ecnec_officer', role: 'ECNEC', committee: 'Executive Committee of the National Economic Council' },
-      MOP: { username: 'mop_officer', role: 'MOP', committee: 'Ministry of Planning' },
-      EXEC_LGD: { username: 'lgd_officer', role: 'EXEC', committee: 'Local Government Division', agency: 'LGD' },
-      EXEC_MOEDU: { username: 'moedu_officer', role: 'EXEC', committee: 'Ministry of Education', agency: 'MOEDU' },
-      EXEC_PWD: { username: 'pwd_officer', role: 'EXEC', committee: 'Public Works Department', agency: 'PWD' },
-      APP: { username: 'citizen', role: 'APP', committee: 'Citizen Application User' },
+      SYSADMIN: { user_id: 'admin', username: 'admin', role: 'SYSADMIN', committee: 'System Admin' },
+      ECNEC: { user_id: 'ecnec_officer', username: 'ecnec_officer', role: 'ECNEC', committee: 'Executive Committee of the National Economic Council' },
+      MOP: { user_id: 'mop_officer', username: 'mop_officer', role: 'MOP', committee: 'Ministry of Planning' },
+      EXEC_LGD: { user_id: 'lgd_officer', username: 'lgd_officer', role: 'EXEC', committee: 'Local Government Division', agency: 'LGD' },
+      EXEC_MOEDU: { user_id: 'moedu_officer', username: 'moedu_officer', role: 'EXEC', committee: 'Ministry of Education', agency: 'MOEDU' },
+      EXEC_PWD: { user_id: 'pwd_officer', username: 'pwd_officer', role: 'EXEC', committee: 'Public Works Department', agency: 'PWD' },
+      APP: { user_id: 'citizen', username: 'citizen', role: 'APP', committee: 'Citizen A (Public User)' },
+      CITIZEN_A: { user_id: 'citizen', username: 'citizen', role: 'APP', committee: 'Citizen A (Public User)' },
+      CITIZEN_B: { user_id: 'citizen_b', username: 'citizen_b', role: 'APP', committee: 'Citizen B (Public User)' },
     };
 
     const user = roleMap[roleType] || roleMap.APP;
@@ -163,7 +179,7 @@ export const api = {
     if (saved) {
       try { return JSON.parse(saved); } catch { }
     }
-    return { username: 'guest', role: 'APP', committee: 'Citizen Public User' };
+    return { user_id: 'guest', username: 'guest', role: 'APP', committee: 'Guest Public User' };
   },
 
   logout: () => {
@@ -231,19 +247,34 @@ export const api = {
   },
 
   // Proposals
-  getProposals: async (params?: { authority?: string; agency?: string; status?: string }): Promise<Proposal[]> => {
+  getProposals: async (params?: { authority?: string; agency?: string; status?: string; search?: string; location?: string }): Promise<Proposal[]> => {
     if (await checkBackendHealth()) {
       try {
         const q = new URLSearchParams();
         if (params?.authority) q.append('authority', params.authority);
         if (params?.agency) q.append('agency', params.agency);
         if (params?.status) q.append('status', params.status);
+        if (params?.search) q.append('search', params.search);
+        if (params?.location) q.append('location', params.location);
         return await request<Proposal[]>(`/proposals?${q.toString()}`);
       } catch (err) {
+        if (isClientRejection(err)) throw err;
         console.warn('Backend getProposals failed, falling back to browser engine', err);
       }
     }
     return browserEngine.getProposals(params);
+  },
+
+  getProposalDetail: async (id: string): Promise<Proposal> => {
+    if (await checkBackendHealth()) {
+      try {
+        return await request<Proposal>(`/proposals/${id}`);
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend getProposalDetail failed, falling back to browser engine', err);
+      }
+    }
+    return browserEngine.getProposalDetail(id);
   },
 
   suggestTimeframe: async (cost: number, timespan: number, exec_agency: string, location: string, dependency_id?: string): Promise<TimeframeSuggestion> => {
@@ -260,6 +291,7 @@ export const api = {
           method: 'POST',
         });
       } catch (err) {
+        if (isClientRejection(err)) throw err;
         console.warn('Backend suggestTimeframe failed, falling back to browser engine', err);
       }
     }
@@ -284,10 +316,70 @@ export const api = {
           body: JSON.stringify(data),
         });
       } catch (err) {
+        if (isClientRejection(err)) throw err;
         console.warn('Backend createProposal failed, falling back to browser engine', err);
       }
     }
     return browserEngine.createProposal(data);
+  },
+
+  updateProposal: async (id: string, updates: ProposalUpdateInput): Promise<Proposal> => {
+    if (await checkBackendHealth()) {
+      try {
+        return await request<Proposal>(`/proposals/${id}`, {
+          method: 'PUT',
+          body: JSON.stringify(updates),
+        });
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend updateProposal failed, falling back to browser engine', err);
+      }
+    }
+    return browserEngine.updateProposal(id, updates);
+  },
+
+  updateProposalStatus: async (id: string, status: string, review_notes?: string): Promise<Proposal> => {
+    if (await checkBackendHealth()) {
+      try {
+        return await request<Proposal>(`/proposals/${id}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status, review_notes }),
+        });
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend updateProposalStatus failed, falling back to browser engine', err);
+      }
+    }
+    return browserEngine.updateProposalStatus(id, status, review_notes);
+  },
+
+  deleteProposal: async (id: string): Promise<{ message: string; proposal_id: string }> => {
+    if (await checkBackendHealth()) {
+      try {
+        return await request<{ message: string; proposal_id: string }>(`/proposals/${id}`, {
+          method: 'DELETE',
+        });
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend deleteProposal failed, falling back to browser engine', err);
+      }
+    }
+    return browserEngine.deleteProposal(id);
+  },
+
+  rateProposal: async (id: string, rating: number, comment?: string): Promise<ProposalRatingResponse> => {
+    if (await checkBackendHealth()) {
+      try {
+        return await request<ProposalRatingResponse>(`/proposals/${id}/ratings`, {
+          method: 'POST',
+          body: JSON.stringify({ rating, comment }),
+        });
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend rateProposal failed, falling back to browser engine', err);
+      }
+    }
+    return browserEngine.rateProposal(id, rating, comment);
   },
 
   approveProposal: async (id: string, notes?: string, approved_start_date?: string) => {
@@ -298,6 +390,7 @@ export const api = {
           body: JSON.stringify({ review_notes: notes, approved_start_date }),
         });
       } catch (err) {
+        if (isClientRejection(err)) throw err;
         console.warn('Backend approve failed, falling back to browser engine', err);
       }
     }
@@ -312,6 +405,7 @@ export const api = {
           body: JSON.stringify({ rejection_reason: reason }),
         });
       } catch (err) {
+        if (isClientRejection(err)) throw err;
         console.warn('Backend reject failed, falling back to browser engine', err);
       }
     }
