@@ -1,0 +1,796 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Cloud Firestore collections:
+//
+// 1. Collection: users
+//    Document ID: {uid} (matches Firebase Auth request.auth.uid)
+//    Fields:
+//      - uid: string (required, immutable, == uid, 1..128 chars)
+//      - email: string (required, immutable, valid email or "", <= 320 chars)
+//      - displayName: string (required, 1..120 chars)
+//      - role: string (required, enum: ['SYSADMIN', 'ECNEC', 'MOP', 'EXEC', 'APP'])
+//      - agency: string | null (optional, 1..40 chars; null for APP on create)
+//      - committee: string | null (optional, 1..160 chars)
+//      - verified: bool (optional)
+//      - createdAt: string | timestamp | null (optional, immutable, <= 64 chars if string)
+//      - updatedAt: string | timestamp | null (optional, <= 64 chars if string)
+//      - serverUpdatedAt: timestamp (optional, == request.time when written)
+//
+// 2. Collection: role_requests
+//    Document ID: {uid} (matches Firebase Auth request.auth.uid)
+//    Fields:
+//      - uid: string (required, immutable, == uid, 1..128 chars)
+//      - email: string (required, valid email or "", <= 320 chars)
+//      - displayName: string (required, 1..120 chars)
+//      - requestedRole: string (required, enum: ['EXEC', 'MOP', 'ECNEC', 'SYSADMIN'])
+//      - requestedAgency: string | null (optional, 1..40 chars)
+//      - designation: string | null (optional, 1..150 chars)
+//      - status: string (required, enum: ['Pending', 'Approved', 'Rejected'])
+//      - createdAt: string | timestamp | null (optional, <= 64 chars if string)
+//      - serverCreatedAt: timestamp (optional, == request.time when written)
+//      - reviewedBy: string | null (optional, SYSADMIN only, 1..120 chars)
+//      - reviewedAt: string | timestamp | null (optional, SYSADMIN only, <= 64 chars if string)
+//
+// 3. Collection: proposals
+//    Document ID: {proposalId}
+//    Fields:
+//      - proposal_id: string (required, immutable, == proposalId, 1..128 chars)
+//      - name: string (required, 1..200 chars)
+//      - location: string (required, 1..120 chars)
+//      - latitude: number (required, -90..90)
+//      - longitude: number (required, -180..180)
+//      - exec: string (required, 1..40 chars)
+//      - cost: number (required, > 0 and <= 1000000)
+//      - timespan: int (required, 1..15)
+//      - goal: string | null (optional, <= 2000 chars)
+//      - proposal_date: string (required, 1..32 chars)
+//      - status: string (required, enum: ['Pending', 'Under Review', 'Revision Requested', 'Approved', 'Rejected', 'Withdrawn'])
+//      - approving_authority: string (required, enum: ['ECNEC', 'MOP'])
+//      - suggested_start_date: string | null (optional, <= 32 chars)
+//      - suggested_end_date: string | null (optional, <= 32 chars)
+//      - review_notes: string | null (optional, <= 2000 chars)
+//      - approved_at: string | timestamp | null (optional, <= 64 chars if string)
+//      - components: list (optional, max 50 items; first element map if non-empty)
+//      - average_rating: number | null (optional, 0..5)
+//      - rating_count: int (optional, 0..10000000)
+//      - user_rating: number | null (optional, 1..5)
+//      - eia_clearance: string | null (optional, enum: ['Cleared', 'In Review', 'Pending', 'Exempt'])
+//      - land_acquisition_status: string | null (optional, enum: ['Cleared', 'DC NOC Pending', 'Not Required'])
+//      - finance_concurrence: bool | null (optional)
+//      - eirr_pct: number | null (optional, 0..100)
+//      - bcr_ratio: number | null (optional, 0..20)
+//      - updatedAt: string | timestamp | null (optional, <= 64 chars if string)
+//      - serverUpdatedAt: timestamp (optional, == request.time when written)
+//
+// 4. Collection: proposal_ratings
+//    Document ID: {proposalId}_{uid}
+//    Fields:
+//      - proposal_id: string (required, 1..128 chars)
+//      - uid: string (required, == request.auth.uid, 1..128 chars)
+//      - username: string (required, 1..160 chars)
+//      - rating: int (required, 1..5)
+//      - comment: string | null (optional, <= 1000 chars)
+//      - createdAt: string | timestamp | null (optional, <= 64 chars if string)
+//      - serverCreatedAt: timestamp (optional, == request.time on create)
+//    Note: Immutable after creation (update denied; delete SYSADMIN only).
+//
+// 5. Collection: tenders
+//    Document ID: {tenderId}
+//    Fields:
+//      - id: string (required, immutable, == tenderId, 1..128 chars)
+//      - package_code: string (required, 1..80 chars)
+//      - egp_tender_id: string (required, 1..80 chars)
+//      - project_id: string | null (optional, <= 80 chars)
+//      - project_name: string | null (optional, <= 200 chars)
+//      - proposal_id: string | null (optional, <= 80 chars)
+//      - agency: string (required, 1..40 chars)
+//      - title: string (required, 1..240 chars)
+//      - procurement_method: string (required, enum: ['OTM', 'LTM', 'RFP', 'DPM'])
+//      - official_estimate_cr: number (required, > 0 and <= 1000000)
+//      - contract_value_cr: number | null (optional, 0..1000000)
+//      - contractor_name: string | null (optional, <= 200 chars)
+//      - performance_security_pct: number | null (optional, 0..30)
+//      - stage: string (required, enum: ['NIT Published', 'Evaluation', 'NOA Issued', 'Work Order Active', 'Completed', 'Terminated'])
+//      - milestone_pct: number (required, 0..100)
+//      - ipc_billed_cr: number (required, 0..1000000)
+//      - awarded_date: string | null (optional, <= 32 chars)
+//      - created_at: string | timestamp | null (optional, immutable, <= 64 chars if string)
+//      - updated_at: string | timestamp | null (optional, <= 64 chars if string)
+//      - serverUpdatedAt: timestamp (optional, == request.time when written)
+//
+// 6. Collection: adp_releases
+//    Document ID: {releaseId}
+//    Fields:
+//      - id: string (required, immutable, == releaseId, 1..128 chars)
+//      - fiscal_year: string (required, 1..40 chars)
+//      - project_id: string (required, 1..80 chars)
+//      - project_name: string | null (optional, <= 200 chars)
+//      - project_cost_cr: number | null (optional, 0..1000000)
+//      - project_actual_cost_cr: number | null (optional, 0..1000000)
+//      - cost_escalation_pct: number | null (optional, 0..10000)
+//      - agency: string (required, 1..40 chars)
+//      - adp_allocation_cr: number (required, > 0 and <= 1000000)
+//      - fund_released_cr: number (required, 0..1000000)
+//      - actual_disbursed_cr: number (required, 0..1000000)
+//      - go_reference: string | null (optional, <= 120 chars)
+//      - tranche_label: string (required, 1..80 chars)
+//      - rdpp_status: string (required, enum: ['Within DPP Limit', 'RDPP Review Required', '1st RDPP Approved'])
+//      - remarks: string | null (optional, <= 1000 chars)
+//      - release_date: string (required, 1..32 chars)
+//      - created_at: string | timestamp | null (optional, immutable, <= 64 chars if string)
+//      - updated_at: string | timestamp | null (optional, <= 64 chars if string)
+//      - serverUpdatedAt: timestamp (optional, == request.time when written)
+//
+// 7. Collection: civic_issues
+//    Document ID: {issueId}
+//    Fields:
+//      - id: string (required, immutable, == issueId, 1..128 chars)
+//      - uid: string (required, immutable, == request.auth.uid on create, 1..128 chars)
+//      - project_id: string (required, 1..80 chars)
+//      - project_name: string | null (optional, <= 200 chars)
+//      - category: string (required, enum: ['Traffic Bottleneck', 'Road Damage', 'Waterlogging', 'Work Stalled', 'Safety Hazard'])
+//      - description: string (required, 1..2000 chars)
+//      - citizen_name: string (required, 1..120 chars)
+//      - citizen_phone: null (optional; non-null PII disallowed on shared-readable doc)
+//      - location_name: string (required, 1..120 chars)
+//      - latitude: number | null (optional, -90..90)
+//      - longitude: number | null (optional, -180..180)
+//      - photo_url: string | null (optional, <= 300000 chars; https/http URL or compressed base64 image data URI)
+//      - upvotes: int (required, 1..10000000; == 1 on create; +0 or +1 per update)
+//      - has_upvoted: bool | null (optional)
+//      - status: string (required, enum: ['Open', 'Assigned', 'Under Investigation', 'Remediated', 'Closed'])
+//      - assigned_agency: string | null (optional, <= 40 chars)
+//      - sla_hours: int | null (optional, 1..8760)
+//      - sla_due_at: string | timestamp | null (optional, <= 64 chars if string)
+//      - escalated: bool | null (optional, false on create; one-way true on citizen escalation)
+//      - resolution_notes: string | null (optional, <= 2000 chars)
+//      - updated_by: string | null (optional, <= 120 chars)
+//      - updated_at: string | timestamp | null (optional, <= 64 chars if string)
+//      - created_at: string | timestamp | null (optional, immutable, <= 64 chars if string)
+//      - serverUpdatedAt: timestamp (optional, == request.time when written)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated via Firebase Auth
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Alias matching standard naming conventions
+    function isSignedIn() {
+      return isAuthenticated();
+    }
+
+    // Check if caller owns the document by document ID
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if caller owns the document by stored uid field
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.uid;
+    }
+
+    // Verify uid field matches caller on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Verify uid field is unchanged on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate document contains only allowed keys
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate immutable fields were not modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate required non-empty string length on request.resource.data
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate an arbitrary string value is within bounds
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate optional nullable string value
+    function isOptionalNullableString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string && data[field].size() >= minLen && data[field].size() <= maxLen);
+    }
+
+    // Validate optional string/timestamp date field (for ISO string or Firestore Timestamp)
+    function isOptionalDateLike(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is timestamp ||
+        (data[field] is string && data[field].size() >= 1 && data[field].size() <= 64);
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 320 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate HTTPS/HTTP URL or bounded compressed image data URI
+    function isValidPhotoOrUrl(val) {
+      return val is string &&
+        val.size() <= 300000 &&
+        (val.matches("^https://.*") ||
+         val.matches("^http://.*") ||
+         val.matches("^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$"));
+    }
+
+    // Validate positive numeric field on request.resource.data
+    function isPositive(field) {
+      return request.resource.data[field] is number && request.resource.data[field] > 0;
+    }
+
+    // Validate list type and max size
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // Ensure server timestamp field matches request.time on create
+    function serverTimestampValidOnCreate(field) {
+      return !(field in request.resource.data) ||
+        request.resource.data[field] == request.time;
+    }
+
+    // Ensure server timestamp field matches request.time whenever modified on update
+    function serverTimestampValidOnUpdate(field) {
+      return !(field in request.resource.data.diff(resource.data).affectedKeys()) ||
+        request.resource.data[field] == request.time;
+    }
+
+    // ===============================================================
+    // Role-Based Access Control (RBAC) Authority Helpers
+    // ===============================================================
+    // Supports optional Firebase custom claim `request.auth.token.role`
+    // with Firestore `/users/{uid}` document lookup fallback.
+
+    function getUserRole() {
+      return ('role' in request.auth.token &&
+              request.auth.token.role is string &&
+              request.auth.token.role.size() > 0)
+        ? request.auth.token.role
+        : (exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'APP')
+            : 'APP');
+    }
+
+    function isSysAdmin() {
+      return isAuthenticated() && getUserRole() == 'SYSADMIN';
+    }
+
+    function isEcnec() {
+      return isAuthenticated() && getUserRole() == 'ECNEC';
+    }
+
+    function isMop() {
+      return isAuthenticated() && getUserRole() == 'MOP';
+    }
+
+    function isExec() {
+      return isAuthenticated() &&
+        (getUserRole() == 'EXEC' || getUserRole().matches("^EXEC_[A-Z0-9_]+$"));
+    }
+
+    function isApprover() {
+      return isEcnec() || isMop();
+    }
+
+    function isOfficer() {
+      return isSysAdmin() || isExec() || isApprover();
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUserProfile(data, uid) {
+      return hasOnlyAllowedFields([
+          'uid', 'email', 'displayName', 'role', 'agency',
+          'committee', 'verified', 'createdAt', 'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        hasRequiredFields(['uid', 'email', 'displayName', 'role']) &&
+        isBoundedString(data.uid, 1, 128) &&
+        data.uid == uid &&
+        data.email is string &&
+        data.email.size() <= 320 &&
+        (data.email == '' || isValidEmail(data.email)) &&
+        isBoundedString(data.displayName, 1, 120) &&
+        data.role in ['SYSADMIN', 'ECNEC', 'MOP', 'EXEC', 'APP'] &&
+        isOptionalNullableString(data, 'agency', 1, 40) &&
+        isOptionalNullableString(data, 'committee', 1, 160) &&
+        (!('verified' in data) || data.verified is bool) &&
+        isOptionalDateLike(data, 'createdAt') &&
+        isOptionalDateLike(data, 'updatedAt') &&
+        (!('serverUpdatedAt' in data) || data.serverUpdatedAt is timestamp);
+    }
+
+    function isValidRoleRequest(data, uid) {
+      return hasOnlyAllowedFields([
+          'uid', 'email', 'displayName', 'requestedRole', 'requestedAgency',
+          'designation', 'status', 'createdAt', 'serverCreatedAt',
+          'reviewedBy', 'reviewedAt'
+        ]) &&
+        hasRequiredFields(['uid', 'email', 'displayName', 'requestedRole', 'status']) &&
+        isBoundedString(data.uid, 1, 128) &&
+        data.uid == uid &&
+        data.email is string &&
+        data.email.size() <= 320 &&
+        (data.email == '' || isValidEmail(data.email)) &&
+        isBoundedString(data.displayName, 1, 120) &&
+        data.requestedRole in ['EXEC', 'MOP', 'ECNEC', 'SYSADMIN'] &&
+        isOptionalNullableString(data, 'requestedAgency', 1, 40) &&
+        isOptionalNullableString(data, 'designation', 1, 150) &&
+        data.status in ['Pending', 'Approved', 'Rejected'] &&
+        isOptionalDateLike(data, 'createdAt') &&
+        (!('serverCreatedAt' in data) || data.serverCreatedAt is timestamp) &&
+        isOptionalNullableString(data, 'reviewedBy', 1, 120) &&
+        isOptionalDateLike(data, 'reviewedAt');
+    }
+
+    function isValidProposal(data, proposalId) {
+      return hasOnlyAllowedFields([
+          'proposal_id', 'name', 'location', 'latitude', 'longitude', 'exec',
+          'cost', 'timespan', 'goal', 'proposal_date', 'status',
+          'approving_authority', 'suggested_start_date', 'suggested_end_date',
+          'review_notes', 'approved_at', 'components', 'average_rating',
+          'rating_count', 'user_rating', 'eia_clearance',
+          'land_acquisition_status', 'finance_concurrence', 'eirr_pct',
+          'bcr_ratio', 'updatedAt', 'serverUpdatedAt'
+        ]) &&
+        hasRequiredFields([
+          'proposal_id', 'name', 'location', 'latitude', 'longitude',
+          'exec', 'cost', 'timespan', 'proposal_date', 'status',
+          'approving_authority'
+        ]) &&
+        isBoundedString(data.proposal_id, 1, 128) &&
+        data.proposal_id == proposalId &&
+        isBoundedString(data.name, 1, 200) &&
+        isBoundedString(data.location, 1, 120) &&
+        data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+        isBoundedString(data.exec, 1, 40) &&
+        data.cost is number && data.cost > 0 && data.cost <= 1000000 &&
+        data.timespan is int && data.timespan >= 1 && data.timespan <= 15 &&
+        isOptionalNullableString(data, 'goal', 0, 2000) &&
+        isBoundedString(data.proposal_date, 1, 32) &&
+        data.status in [
+          'Pending', 'Under Review', 'Revision Requested',
+          'Approved', 'Rejected', 'Withdrawn'
+        ] &&
+        data.approving_authority in ['ECNEC', 'MOP'] &&
+        isOptionalNullableString(data, 'suggested_start_date', 1, 32) &&
+        isOptionalNullableString(data, 'suggested_end_date', 1, 32) &&
+        isOptionalNullableString(data, 'review_notes', 0, 2000) &&
+        isOptionalDateLike(data, 'approved_at') &&
+        (!('components' in data) ||
+          (isValidList(data.components, 50) &&
+           (data.components.size() == 0 || data.components[0] is map))) &&
+        (!('average_rating' in data) || data.average_rating == null ||
+          (data.average_rating is number && data.average_rating >= 0 && data.average_rating <= 5)) &&
+        (!('rating_count' in data) ||
+          (data.rating_count is int && data.rating_count >= 0 && data.rating_count <= 10000000)) &&
+        (!('user_rating' in data) || data.user_rating == null ||
+          (data.user_rating is number && data.user_rating >= 1 && data.user_rating <= 5)) &&
+        (!('eia_clearance' in data) || data.eia_clearance == null ||
+          data.eia_clearance in ['Cleared', 'In Review', 'Pending', 'Exempt']) &&
+        (!('land_acquisition_status' in data) || data.land_acquisition_status == null ||
+          data.land_acquisition_status in ['Cleared', 'DC NOC Pending', 'Not Required']) &&
+        (!('finance_concurrence' in data) || data.finance_concurrence == null ||
+          data.finance_concurrence is bool) &&
+        (!('eirr_pct' in data) || data.eirr_pct == null ||
+          (data.eirr_pct is number && data.eirr_pct >= 0 && data.eirr_pct <= 100)) &&
+        (!('bcr_ratio' in data) || data.bcr_ratio == null ||
+          (data.bcr_ratio is number && data.bcr_ratio >= 0 && data.bcr_ratio <= 20)) &&
+        isOptionalDateLike(data, 'updatedAt') &&
+        (!('serverUpdatedAt' in data) || data.serverUpdatedAt is timestamp);
+    }
+
+    function isValidProposalRatingUpdate(proposalId) {
+      let ratingPath = /databases/$(database)/documents/proposal_ratings/$(proposalId + '_' + request.auth.uid);
+      return request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['average_rating', 'rating_count', 'updatedAt', 'serverUpdatedAt']) &&
+        request.resource.data.rating_count is int &&
+        request.resource.data.rating_count == resource.data.get('rating_count', 0) + 1 &&
+        request.resource.data.average_rating is number &&
+        request.resource.data.average_rating >= 1 &&
+        request.resource.data.average_rating <= 5 &&
+        !exists(ratingPath) &&
+        existsAfter(ratingPath) &&
+        getAfter(ratingPath).data.proposal_id == proposalId &&
+        getAfter(ratingPath).data.uid == request.auth.uid;
+    }
+
+    function isValidProposalRating(data, ratingId) {
+      return hasOnlyAllowedFields([
+          'proposal_id', 'uid', 'username', 'rating', 'comment',
+          'createdAt', 'serverCreatedAt'
+        ]) &&
+        hasRequiredFields(['proposal_id', 'uid', 'username', 'rating']) &&
+        isBoundedString(data.proposal_id, 1, 128) &&
+        isBoundedString(data.uid, 1, 128) &&
+        data.uid == request.auth.uid &&
+        ratingId == data.proposal_id + '_' + request.auth.uid &&
+        isBoundedString(data.username, 1, 160) &&
+        data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+        isOptionalNullableString(data, 'comment', 0, 1000) &&
+        isOptionalDateLike(data, 'createdAt') &&
+        (!('serverCreatedAt' in data) || data.serverCreatedAt is timestamp);
+    }
+
+    function isValidTender(data, tenderId) {
+      return hasOnlyAllowedFields([
+          'id', 'package_code', 'egp_tender_id', 'project_id', 'project_name',
+          'proposal_id', 'agency', 'title', 'procurement_method',
+          'official_estimate_cr', 'contract_value_cr', 'contractor_name',
+          'performance_security_pct', 'stage', 'milestone_pct', 'ipc_billed_cr',
+          'awarded_date', 'updated_at', 'created_at', 'serverUpdatedAt'
+        ]) &&
+        hasRequiredFields([
+          'id', 'package_code', 'egp_tender_id', 'agency', 'title',
+          'procurement_method', 'official_estimate_cr', 'stage',
+          'milestone_pct', 'ipc_billed_cr'
+        ]) &&
+        isBoundedString(data.id, 1, 128) &&
+        data.id == tenderId &&
+        isBoundedString(data.package_code, 1, 80) &&
+        isBoundedString(data.egp_tender_id, 1, 80) &&
+        isOptionalNullableString(data, 'project_id', 1, 80) &&
+        isOptionalNullableString(data, 'project_name', 1, 200) &&
+        isOptionalNullableString(data, 'proposal_id', 1, 80) &&
+        isBoundedString(data.agency, 1, 40) &&
+        isBoundedString(data.title, 1, 240) &&
+        data.procurement_method in ['OTM', 'LTM', 'RFP', 'DPM'] &&
+        data.official_estimate_cr is number &&
+        data.official_estimate_cr > 0 && data.official_estimate_cr <= 1000000 &&
+        (!('contract_value_cr' in data) || data.contract_value_cr == null ||
+          (data.contract_value_cr is number && data.contract_value_cr >= 0 && data.contract_value_cr <= 1000000)) &&
+        isOptionalNullableString(data, 'contractor_name', 0, 200) &&
+        (!('performance_security_pct' in data) || data.performance_security_pct == null ||
+          (data.performance_security_pct is number && data.performance_security_pct >= 0 && data.performance_security_pct <= 30)) &&
+        data.stage in [
+          'NIT Published', 'Evaluation', 'NOA Issued',
+          'Work Order Active', 'Completed', 'Terminated'
+        ] &&
+        data.milestone_pct is number &&
+        data.milestone_pct >= 0 && data.milestone_pct <= 100 &&
+        data.ipc_billed_cr is number &&
+        data.ipc_billed_cr >= 0 && data.ipc_billed_cr <= 1000000 &&
+        isOptionalNullableString(data, 'awarded_date', 1, 32) &&
+        isOptionalDateLike(data, 'created_at') &&
+        isOptionalDateLike(data, 'updated_at') &&
+        (!('serverUpdatedAt' in data) || data.serverUpdatedAt is timestamp);
+    }
+
+    function isValidAdpRelease(data, releaseId) {
+      return hasOnlyAllowedFields([
+          'id', 'fiscal_year', 'project_id', 'project_name', 'project_cost_cr',
+          'project_actual_cost_cr', 'cost_escalation_pct', 'agency',
+          'adp_allocation_cr', 'fund_released_cr', 'actual_disbursed_cr',
+          'go_reference', 'tranche_label', 'rdpp_status', 'remarks',
+          'release_date', 'created_at', 'updated_at', 'serverUpdatedAt'
+        ]) &&
+        hasRequiredFields([
+          'id', 'fiscal_year', 'project_id', 'agency', 'adp_allocation_cr',
+          'fund_released_cr', 'actual_disbursed_cr', 'tranche_label',
+          'rdpp_status', 'release_date'
+        ]) &&
+        isBoundedString(data.id, 1, 128) &&
+        data.id == releaseId &&
+        isBoundedString(data.fiscal_year, 1, 40) &&
+        isBoundedString(data.project_id, 1, 80) &&
+        isOptionalNullableString(data, 'project_name', 1, 200) &&
+        (!('project_cost_cr' in data) || data.project_cost_cr == null ||
+          (data.project_cost_cr is number && data.project_cost_cr >= 0 && data.project_cost_cr <= 1000000)) &&
+        (!('project_actual_cost_cr' in data) || data.project_actual_cost_cr == null ||
+          (data.project_actual_cost_cr is number && data.project_actual_cost_cr >= 0 && data.project_actual_cost_cr <= 1000000)) &&
+        (!('cost_escalation_pct' in data) || data.cost_escalation_pct == null ||
+          (data.cost_escalation_pct is number && data.cost_escalation_pct >= 0 && data.cost_escalation_pct <= 10000)) &&
+        isBoundedString(data.agency, 1, 40) &&
+        data.adp_allocation_cr is number &&
+        data.adp_allocation_cr > 0 && data.adp_allocation_cr <= 1000000 &&
+        data.fund_released_cr is number &&
+        data.fund_released_cr >= 0 && data.fund_released_cr <= 1000000 &&
+        data.actual_disbursed_cr is number &&
+        data.actual_disbursed_cr >= 0 && data.actual_disbursed_cr <= 1000000 &&
+        isOptionalNullableString(data, 'go_reference', 0, 120) &&
+        isBoundedString(data.tranche_label, 1, 80) &&
+        data.rdpp_status in ['Within DPP Limit', 'RDPP Review Required', '1st RDPP Approved'] &&
+        isOptionalNullableString(data, 'remarks', 0, 1000) &&
+        isBoundedString(data.release_date, 1, 32) &&
+        isOptionalDateLike(data, 'created_at') &&
+        isOptionalDateLike(data, 'updated_at') &&
+        (!('serverUpdatedAt' in data) || data.serverUpdatedAt is timestamp);
+    }
+
+    function isValidCivicIssue(data, issueId) {
+      return hasOnlyAllowedFields([
+          'id', 'uid', 'project_id', 'project_name', 'category', 'description',
+          'citizen_name', 'citizen_phone', 'location_name', 'latitude',
+          'longitude', 'photo_url', 'upvotes', 'has_upvoted', 'status',
+          'assigned_agency', 'sla_hours', 'sla_due_at', 'escalated',
+          'resolution_notes', 'updated_by', 'updated_at', 'created_at',
+          'serverUpdatedAt'
+        ]) &&
+        hasRequiredFields([
+          'id', 'uid', 'project_id', 'category', 'description',
+          'citizen_name', 'location_name', 'upvotes', 'status'
+        ]) &&
+        isBoundedString(data.id, 1, 128) &&
+        data.id == issueId &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.project_id, 1, 80) &&
+        isOptionalNullableString(data, 'project_name', 1, 200) &&
+        data.category in [
+          'Traffic Bottleneck', 'Road Damage', 'Waterlogging',
+          'Work Stalled', 'Safety Hazard'
+        ] &&
+        isBoundedString(data.description, 1, 2000) &&
+        isBoundedString(data.citizen_name, 1, 120) &&
+        (!('citizen_phone' in data) || data.citizen_phone == null) &&
+        isBoundedString(data.location_name, 1, 120) &&
+        (!('latitude' in data) || data.latitude == null ||
+          (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
+        (!('longitude' in data) || data.longitude == null ||
+          (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
+        (!('photo_url' in data) || data.photo_url == null || isValidPhotoOrUrl(data.photo_url)) &&
+        data.upvotes is int && data.upvotes >= 1 && data.upvotes <= 10000000 &&
+        (!('has_upvoted' in data) || data.has_upvoted == null || data.has_upvoted is bool) &&
+        data.status in ['Open', 'Assigned', 'Under Investigation', 'Remediated', 'Closed'] &&
+        isOptionalNullableString(data, 'assigned_agency', 1, 40) &&
+        (!('sla_hours' in data) || data.sla_hours == null ||
+          (data.sla_hours is int && data.sla_hours >= 1 && data.sla_hours <= 8760)) &&
+        isOptionalDateLike(data, 'sla_due_at') &&
+        (!('escalated' in data) || data.escalated == null || data.escalated is bool) &&
+        isOptionalNullableString(data, 'resolution_notes', 0, 2000) &&
+        isOptionalNullableString(data, 'updated_by', 1, 120) &&
+        isOptionalDateLike(data, 'updated_at') &&
+        isOptionalDateLike(data, 'created_at') &&
+        (!('serverUpdatedAt' in data) || data.serverUpdatedAt is timestamp);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User Profiles & RBAC Directory (contains PII: email)
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isSysAdmin();
+
+      // Fail-closed self-registration: new accounts are ALWAYS Citizen ('APP')
+      allow create: if isOwner(uid) &&
+        isValidUserProfile(request.resource.data, uid) &&
+        uidUnchanged() &&
+        request.resource.data.role == 'APP' &&
+        (!('agency' in request.resource.data) || request.resource.data.agency == null) &&
+        serverTimestampValidOnCreate('serverUpdatedAt');
+
+      // SYSADMIN assigns role/agency/committee; Owner can only edit display profile
+      allow update: if isValidUserProfile(request.resource.data, uid) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid', 'email', 'createdAt']) &&
+        serverTimestampValidOnUpdate('serverUpdatedAt') &&
+        (
+          (isSysAdmin() &&
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['role', 'agency', 'committee', 'updatedAt', 'serverUpdatedAt'])) ||
+          (isOwner(uid) &&
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['displayName', 'updatedAt', 'serverUpdatedAt']) &&
+            areImmutableFieldsUnchanged(['role', 'agency', 'committee', 'verified']))
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. Officer Role Elevation Requests (contains PII: email)
+    match /role_requests/{uid} {
+      allow read: if isOwner(uid) || isSysAdmin();
+
+      allow create: if isOwner(uid) &&
+        isValidRoleRequest(request.resource.data, uid) &&
+        uidUnchanged() &&
+        request.resource.data.status == 'Pending' &&
+        !('reviewedBy' in request.resource.data) &&
+        !('reviewedAt' in request.resource.data) &&
+        serverTimestampValidOnCreate('serverCreatedAt');
+
+      allow update: if isValidRoleRequest(request.resource.data, uid) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid']) &&
+        (
+          (isOwner(uid) &&
+            request.resource.data.status == 'Pending' &&
+            !('reviewedBy' in request.resource.data) &&
+            !('reviewedAt' in request.resource.data) &&
+            serverTimestampValidOnUpdate('serverCreatedAt')) ||
+          (isSysAdmin() &&
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['status', 'reviewedBy', 'reviewedAt']) &&
+            request.resource.data.status in ['Approved', 'Rejected'] &&
+            hasRequiredFields(['reviewedBy', 'reviewedAt']) &&
+            isBoundedString(request.resource.data.reviewedBy, 1, 120) &&
+            request.resource.data.reviewedAt != null &&
+            areImmutableFieldsUnchanged([
+              'uid', 'email', 'displayName', 'requestedRole',
+              'requestedAgency', 'designation', 'createdAt', 'serverCreatedAt'
+            ]))
+        );
+
+      allow delete: if isSysAdmin();
+    }
+
+    // 3. Infrastructure DPP Proposals
+    match /proposals/{proposalId} {
+      allow read: if isAuthenticated();
+
+      allow create: if (isSysAdmin() || isExec()) &&
+        isValidProposal(request.resource.data, proposalId) &&
+        serverTimestampValidOnCreate('serverUpdatedAt') &&
+        (isSysAdmin() ||
+          request.resource.data.status in ['Pending', 'Under Review', 'Revision Requested']);
+
+      allow update: if isAuthenticated() &&
+        isValidProposal(request.resource.data, proposalId) &&
+        areImmutableFieldsUnchanged(['proposal_id']) &&
+        serverTimestampValidOnUpdate('serverUpdatedAt') &&
+        (
+          // Citizen / signed-in atomic single-rating aggregate update
+          isValidProposalRatingUpdate(proposalId) ||
+          // SYSADMIN full update (excluding rating tamper unless needed)
+          isSysAdmin() ||
+          // EXEC can edit DPP details & compliance, but cannot self-Approve/Reject
+          (isExec() &&
+            areImmutableFieldsUnchanged([
+              'proposal_id', 'average_rating', 'rating_count', 'user_rating', 'approved_at'
+            ]) &&
+            (request.resource.data.status == resource.data.status ||
+              request.resource.data.status in [
+                'Pending', 'Under Review', 'Revision Requested', 'Withdrawn'
+              ])) ||
+          // ECNEC / MOP approving authorities can update status, review notes, & clearances
+          (isApprover() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'review_notes', 'approved_at',
+              'eia_clearance', 'land_acquisition_status', 'finance_concurrence',
+              'eirr_pct', 'bcr_ratio', 'updatedAt', 'serverUpdatedAt'
+            ]) &&
+            (request.resource.data.status == resource.data.status ||
+              (request.resource.data.status in [
+                'Pending', 'Under Review', 'Revision Requested', 'Approved', 'Rejected'
+              ] &&
+              (!(request.resource.data.status in ['Approved', 'Rejected']) ||
+                (isEcnec() && resource.data.cost > 50) ||
+                (isMop() && resource.data.cost <= 50)))))
+        );
+
+      allow delete: if isSysAdmin() || isExec();
+    }
+
+    // 4. Deterministic 1-Per-User Citizen Ratings (${proposalId}_${uid})
+    match /proposal_ratings/{ratingId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated() &&
+        isValidProposalRating(request.resource.data, ratingId) &&
+        uidUnchanged() &&
+        serverTimestampValidOnCreate('serverCreatedAt');
+
+      allow update: if false;
+      allow delete: if isSysAdmin();
+    }
+
+    // 5. e-GP Procurement Tender Packages
+    match /tenders/{tenderId} {
+      allow read: if isAuthenticated();
+
+      allow create: if (isSysAdmin() || isExec()) &&
+        isValidTender(request.resource.data, tenderId) &&
+        serverTimestampValidOnCreate('serverUpdatedAt');
+
+      allow update: if (isSysAdmin() || isExec()) &&
+        isValidTender(request.resource.data, tenderId) &&
+        areImmutableFieldsUnchanged(['id', 'created_at']) &&
+        serverTimestampValidOnUpdate('serverUpdatedAt');
+
+      allow delete: if isSysAdmin();
+    }
+
+    // 6. FY Annual Development Programme (ADP) Fund Releases & RDPP Ledger
+    match /adp_releases/{releaseId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isOfficer() &&
+        isValidAdpRelease(request.resource.data, releaseId) &&
+        serverTimestampValidOnCreate('serverUpdatedAt');
+
+      allow update: if isOfficer() &&
+        isValidAdpRelease(request.resource.data, releaseId) &&
+        areImmutableFieldsUnchanged(['id', 'created_at']) &&
+        serverTimestampValidOnUpdate('serverUpdatedAt');
+
+      allow delete: if isSysAdmin();
+    }
+
+    // 7. Citizen Grievance Redressal System (GRS) Civic Issues
+    match /civic_issues/{issueId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated() &&
+        isValidCivicIssue(request.resource.data, issueId) &&
+        uidUnchanged() &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.status == 'Open' &&
+        request.resource.data.upvotes == 1 &&
+        (!('escalated' in request.resource.data) || request.resource.data.escalated == false) &&
+        (!('resolution_notes' in request.resource.data) || request.resource.data.resolution_notes == null) &&
+        (!('updated_by' in request.resource.data) || request.resource.data.updated_by == null) &&
+        serverTimestampValidOnCreate('serverUpdatedAt');
+
+      allow update: if isAuthenticated() &&
+        isValidCivicIssue(request.resource.data, issueId) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['id', 'uid', 'created_at']) &&
+        serverTimestampValidOnUpdate('serverUpdatedAt') &&
+        (
+          (isOfficer() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'assigned_agency', 'resolution_notes',
+              'updated_by', 'updated_at', 'serverUpdatedAt',
+              'escalated', 'upvotes'
+            ]) &&
+            request.resource.data.upvotes >= resource.data.upvotes &&
+            request.resource.data.upvotes <= resource.data.upvotes + 1) ||
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'upvotes', 'escalated', 'updated_at', 'serverUpdatedAt'
+            ]) &&
+            request.resource.data.upvotes >= resource.data.upvotes &&
+            request.resource.data.upvotes <= resource.data.upvotes + 1 &&
+            (!('escalated' in request.resource.data.diff(resource.data).affectedKeys()) ||
+              request.resource.data.escalated == true))
+        );
+
+      allow delete: if isSysAdmin();
+    }
+
+    // Default deny-all fallback for any unspecified path
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

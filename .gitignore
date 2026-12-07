@@ -16,7 +16,18 @@ backend/test_smart_city.db
 
 # Environment variables
 .env
+*.env
+frontend/.env.local
+frontend/.env.*.local
+backend/.env
 !.env.example
+!frontend/.env.example
+!backend/.env.example
+
+# Firebase local config & emulator caches
+.firebaserc
+!.firebaserc.example
+.firebase/
 
 # Node / Frontend
 node_modules/
