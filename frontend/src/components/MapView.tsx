@@ -6,7 +6,7 @@ import {
   Layers, Eye, EyeOff, Compass, Navigation, Radio,
   Activity, AlertTriangle, ShieldAlert, ChevronRight, MessageSquare
 } from 'lucide-react';
-import { Project, ComponentItem, CityTelemetrySnapshot, CivicIssue } from '../types';
+import { Project, ComponentItem, CityTelemetrySnapshot, CivicIssue, User } from '../types';
 import { useTheme } from '../context/ThemeContext';
 import { telemetryService } from '../services/telemetryService';
 import { api } from '../api';
@@ -19,6 +19,7 @@ const DigitalTwin3D = React.lazy(() => import('./DigitalTwin3D'));
 interface MapViewProps {
   projects: Project[];
   components?: ComponentItem[];
+  user?: User | null;
   onSelectProject: (id: string) => void;
   selectedProjectId?: string | null;
 }
@@ -36,6 +37,7 @@ function getJitteredCoord(lat: number, lng: number, index: number, total: number
 export const MapView: React.FC<MapViewProps> = ({
   projects,
   components = [],
+  user = null,
   onSelectProject,
   selectedProjectId
 }) => {
@@ -688,6 +690,7 @@ export const MapView: React.FC<MapViewProps> = ({
           ) : (
             <CommunityIssueFeed
               projectId={selectedProjectId}
+              user={user}
               onOpenReportModal={() => setIsReportModalOpen(true)}
               onSelectProject={handleFlyToProject}
             />

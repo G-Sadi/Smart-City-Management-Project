@@ -8,6 +8,7 @@ import { ProgressUpdateDesk } from './components/ProgressUpdateDesk';
 import { AdminAuditConsole } from './components/AdminAuditConsole';
 import { AnalyticsDashboard } from './components/AnalyticsDashboard';
 import { AIAdvisorPanel } from './components/AIAdvisorPanel';
+import { GovOpsConsole } from './components/GovOpsConsole';
 import { QuickLoginModal } from './components/QuickLoginModal';
 import { ProposalDetailModal } from './components/ProposalDetailModal';
 import { ProposalEditModal } from './components/ProposalEditModal';
@@ -18,6 +19,7 @@ import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { RoleGuidedTour } from './components/common/RoleGuidedTour';
 import { Project, Proposal, Agency, AnalyticsOverview, User, ComponentItem } from './types';
 import { api, subscribeBackendStatus, checkBackendHealth, subscribeDBChanges } from './api';
+import { subscribeFirebaseAuthSession } from './lib/firebaseAuthService';
 import {
   canAccessApprovalsPortal,
   canAccessProgressDesk,
@@ -118,7 +120,7 @@ function AppContent() {
     return () => unsub();
   }, [isBn, loadCoreData]);
 
-  // Verify current user session asynchronously
+  // Verify current user session & subscribe to Firebase auth session updates
   useEffect(() => {
     api.getMe()
       .then(u => {
@@ -129,6 +131,13 @@ function AppContent() {
         }
       })
       .catch(() => { });
+
+    const unsubFb = subscribeFirebaseAuthSession((fbUser) => {
+      if (fbUser) {
+        setUser(fbUser);
+      }
+    });
+    return () => unsubFb();
   }, []);
 
   // Check backend health & subscribe to connection status
@@ -200,6 +209,7 @@ function AppContent() {
             <MapView
               projects={projects}
               components={components}
+              user={user}
               onSelectProject={(id) => setSelectedProjectId(id)}
               selectedProjectId={selectedProjectId}
             />
@@ -260,9 +270,23 @@ function AppContent() {
 
           {resolvedActiveTab === 'admin' && canAccessAdminConsole(user) && (
             <AdminAuditConsole
+              user={user}
               agencies={agencies}
               onRefreshNeeded={loadCoreData}
               onOpenStressTest={() => setIsStressTestOpen(true)}
+            />
+          )}
+
+          {resolvedActiveTab === 'govops' && (
+            <GovOpsConsole
+              user={user}
+              projects={projects}
+              agencies={agencies}
+              onDataChanged={loadCoreData}
+              onSelectProject={(id) => {
+                setSelectedProjectId(id);
+                handleNavigateTab('map');
+              }}
             />
           )}
 

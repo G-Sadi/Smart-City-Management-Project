@@ -381,6 +381,30 @@ export const ApprovingPortal: React.FC<ApprovingPortalProps> = ({
                         {prop.goal}
                       </p>
                     )}
+
+                    {/* DPP Pre-Approval Compliance Pills */}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1.5 text-[10px]">
+                      <span className={`px-2 py-0.5 rounded-full font-semibold border ${
+                        prop.eia_clearance === 'Cleared'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                          : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800'
+                      }`}>
+                        EIA: {prop.eia_clearance || 'Pending'}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                        Land: {prop.land_acquisition_status || 'Cleared'}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-full font-semibold border ${
+                        prop.finance_concurrence
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                          : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                      }`}>
+                        Finance: {prop.finance_concurrence ? 'Verified' : 'Awaited'}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full font-mono font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                        EIRR {(prop.eirr_pct ?? 14.8).toFixed(1)}% • BCR {(prop.bcr_ratio ?? 1.32).toFixed(2)}x
+                      </span>
+                    </div>
                   </div>
 
                   {/* RCPSP Timeframe Insight */}

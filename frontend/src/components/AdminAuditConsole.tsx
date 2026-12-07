@@ -3,18 +3,30 @@ import {
   ShieldCheck, FileSpreadsheet, RefreshCw, AlertTriangle, 
   CheckCircle2, Plus, Trash2, Database, Eye, Terminal, Clock, 
   Download, Sliders, Filter, Search, Lock, Zap, Code, ExternalLink,
-  FileCode, X
+  FileCode, X, Users, Flame
 } from 'lucide-react';
-import { IngestionAudit, ConstraintItem, Agency, SanitizationAuditItem, AuditChainEntry, AuditVerificationResult, ScaleBenchmarkResult } from '../types';
+import {
+  IngestionAudit, ConstraintItem, Agency, SanitizationAuditItem,
+  AuditChainEntry, AuditVerificationResult, ScaleBenchmarkResult,
+  User, FirebaseUserProfile, RoleElevationRequest
+} from '../types';
 import { api } from '../api';
+import { isFirebaseConfigured } from '../lib/firebase';
+import {
+  listFirestoreUsers,
+  listRoleRequests,
+  assignFirestoreUserRole,
+} from '../lib/firebaseAuthService';
 
 interface AdminAuditConsoleProps {
+  user?: User | null;
   agencies: Agency[];
   onRefreshNeeded: () => void;
   onOpenStressTest?: () => void;
 }
 
 export const AdminAuditConsole: React.FC<AdminAuditConsoleProps> = ({
+  user,
   agencies,
   onRefreshNeeded,
   onOpenStressTest
@@ -48,6 +60,44 @@ export const AdminAuditConsole: React.FC<AdminAuditConsoleProps> = ({
   const [newType, setNewType] = useState('executing_agency_limit');
   const [newDesc, setNewDesc] = useState('');
   const [isCreatingConstraint, setIsCreatingConstraint] = useState(false);
+
+  // Firebase Role Directory & Elevation Requests state
+  const [fbUsers, setFbUsers] = useState<FirebaseUserProfile[]>([]);
+  const [roleRequests, setRoleRequests] = useState<RoleElevationRequest[]>([]);
+  const [fbLoading, setFbLoading] = useState(false);
+  const [roleUpdateBusyUid, setRoleUpdateBusyUid] = useState<string | null>(null);
+  const [fbDirMsg, setFbDirMsg] = useState<string | null>(null);
+
+  const loadFirebaseDirectory = async () => {
+    if (!isFirebaseConfigured) return;
+    setFbLoading(true);
+    try {
+      const [usersList, reqList] = await Promise.all([
+        listFirestoreUsers(),
+        listRoleRequests(),
+      ]);
+      setFbUsers(usersList);
+      setRoleRequests(reqList);
+    } catch {
+      // ignore if user signed in via demo token instead of Firebase Auth
+    } finally {
+      setFbLoading(false);
+    }
+  };
+
+  const handleAssignFirebaseRole = async (uid: string, role: string, agency: string | null) => {
+    setRoleUpdateBusyUid(uid);
+    setFbDirMsg(null);
+    try {
+      await assignFirestoreUserRole(uid, role, agency, user?.username || 'admin');
+      await loadFirebaseDirectory();
+      setFbDirMsg(`Updated Firestore clearance for user ${uid.slice(0, 8)} to ${role}${agency ? ` (${agency})` : ''}.`);
+    } catch (err: any) {
+      setFbDirMsg(`Role update failed: ${err?.message || 'Requires Firebase Admin session'}`);
+    } finally {
+      setRoleUpdateBusyUid(null);
+    }
+  };
 
   const loadData = async () => {
     setLoading(true);
@@ -107,6 +157,7 @@ export const AdminAuditConsole: React.FC<AdminAuditConsoleProps> = ({
 
   useEffect(() => {
     loadData();
+    loadFirebaseDirectory();
   }, []);
 
   const handleReingest = async () => {
@@ -697,6 +748,141 @@ export const AdminAuditConsole: React.FC<AdminAuditConsoleProps> = ({
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* Firebase Users & Officer Clearance Directory (RBAC Administration) */}
+      <div className="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center space-x-2">
+              <Users className="w-4 h-4 text-amber-500" />
+              <span>Firebase Users &amp; Officer Clearance Directory</span>
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Verify pending Officer/Ministry role requests and assign RBAC clearances cleanly in Cloud Firestore.
+            </p>
+          </div>
+          {isFirebaseConfigured && (
+            <button
+              type="button"
+              onClick={loadFirebaseDirectory}
+              disabled={fbLoading}
+              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-xs font-semibold flex items-center space-x-1.5 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${fbLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh Directory</span>
+            </button>
+          )}
+        </div>
+
+        {fbDirMsg && (
+          <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-700 dark:text-emerald-300">
+            {fbDirMsg}
+          </div>
+        )}
+
+        {!isFirebaseConfigured ? (
+          <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 flex items-center space-x-2">
+            <Flame className="w-4 h-4 text-amber-500 flex-shrink-0" />
+            <span>
+              Connect <code className="font-mono">VITE_FIREBASE_*</code> variables in <code className="font-mono">frontend/.env.local</code> and deploy <code className="font-mono">firestore.rules</code> to manage live Firebase user roles here.
+            </span>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {roleRequests.filter(r => r.status === 'Pending').length > 0 && (
+              <div className="space-y-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                  Pending Official Role Requests ({roleRequests.filter(r => r.status === 'Pending').length})
+                </h4>
+                <div className="space-y-2">
+                  {roleRequests
+                    .filter(r => r.status === 'Pending')
+                    .map(req => (
+                      <div
+                        key={req.uid}
+                        className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div>
+                          <strong className="text-slate-900 dark:text-white">{req.displayName}</strong>{' '}
+                          <span className="text-slate-500 font-mono">({req.email})</span>
+                          <p className="text-[11px] text-amber-800 dark:text-amber-200 mt-0.5">
+                            Requested: <strong>{req.requestedRole}</strong>
+                            {req.requestedAgency ? ` • Agency: ${req.requestedAgency}` : ''} • {req.designation}
+                          </p>
+                        </div>
+                        <div className="flex items-center space-x-2">
+                          <button
+                            type="button"
+                            disabled={roleUpdateBusyUid === req.uid}
+                            onClick={() => handleAssignFirebaseRole(req.uid, req.requestedRole, req.requestedAgency || null)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                          >
+                            Approve Clearance
+                          </button>
+                          <button
+                            type="button"
+                            disabled={roleUpdateBusyUid === req.uid}
+                            onClick={() => handleAssignFirebaseRole(req.uid, 'APP', null)}
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700 max-h-64 overflow-y-auto">
+              <table className="w-full text-left text-xs text-slate-600 dark:text-slate-300">
+                <thead className="bg-slate-100 dark:bg-slate-900/80 text-[11px] font-semibold uppercase sticky top-0">
+                  <tr>
+                    <th className="py-2 px-3">User / Email</th>
+                    <th className="py-2 px-3">Current Role</th>
+                    <th className="py-2 px-3">Agency</th>
+                    <th className="py-2 px-3">Assign Role Clearance</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {fbUsers.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-4 px-3 text-center text-slate-400">
+                        No Firestore user profiles loaded yet (sign in with a Firebase SysAdmin account).
+                      </td>
+                    </tr>
+                  ) : (
+                    fbUsers.map((u) => (
+                      <tr key={u.uid}>
+                        <td className="py-2 px-3">
+                          <strong className="text-slate-900 dark:text-white block">{u.displayName}</strong>
+                          <span className="font-mono text-[10px] text-slate-400">{u.email}</span>
+                        </td>
+                        <td className="py-2 px-3 font-mono font-bold text-indigo-600 dark:text-indigo-400">{u.role}</td>
+                        <td className="py-2 px-3">{u.agency || '—'}</td>
+                        <td className="py-2 px-3">
+                          <select
+                            disabled={roleUpdateBusyUid === u.uid}
+                            value={u.role}
+                            onChange={(e) => handleAssignFirebaseRole(u.uid, e.target.value, e.target.value === 'EXEC' ? (u.agency || 'LGD') : null)}
+                            className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs"
+                          >
+                            <option value="APP">Citizen (APP)</option>
+                            <option value="EXEC">Executing Agency (EXEC)</option>
+                            <option value="MOP">Planning Ministry (MOP)</option>
+                            <option value="ECNEC">ECNEC Authority</option>
+                            <option value="SYSADMIN">System Admin (SYSADMIN)</option>
+                          </select>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* OpenAPI 3.1 Specification Modal */}

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Search, X, Building2, MapPin, HardHat, FileSpreadsheet,
   ArrowRight, Sparkles, CheckCircle2, Clock, Layers, ShieldCheck,
-  AlertTriangle, Sun, Moon, Languages, UserCheck, RefreshCw, Command
+  AlertTriangle, Sun, Moon, Languages, UserCheck, RefreshCw, Command, Briefcase
 } from 'lucide-react';
 import { Project, Agency, ComponentItem, Proposal, User } from '../types';
 import { useLanguage } from '../context/LanguageContext';
@@ -121,6 +121,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         badgeColor: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300',
         handler: () => {
           onNavigateTab?.('proposals');
+          onClose();
+        },
+      },
+      {
+        id: 'act-govops',
+        type: 'action',
+        title: isBn ? 'ই-জিপি টেন্ডার ও এডিপি তহবিল হাব' : 'e-GP Tenders, FY ADP Ledger & GRS Desk',
+        subtitle: isBn ? 'দরপত্র, অর্থছাড় ও নাগরিক অভিযোগ SLA পর্যবেক্ষণ করুন' : 'Inspect procurement packages, ADP fund releases, RDPP alerts & GRS SLAs',
+        icon: Briefcase,
+        badge: citizenView ? 'Public' : 'Supply',
+        badgeColor: 'bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300',
+        handler: () => {
+          onNavigateTab?.('govops');
           onClose();
         },
       },

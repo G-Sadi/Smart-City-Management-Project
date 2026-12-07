@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   Building2, MapPin, BarChart3, FileSpreadsheet,
   ShieldCheck, RefreshCw, Sun, Moon, Sparkles, UserCheck,
-  CheckCircle2, Search, Menu, X, Command, Sliders, Languages
+  CheckCircle2, Search, Menu, X, Command, Sliders, Languages, Briefcase
 } from 'lucide-react';
 import { User } from '../types';
 import { useTheme } from '../context/ThemeContext';
@@ -71,6 +71,13 @@ export const Navbar: React.FC<NavbarProps> = ({
         ? (isBn ? 'পৌর প্রস্তাবনা' : 'Municipal Proposals')
         : 'DPP & RCPSP Lab',
       icon: FileSpreadsheet,
+      visible: true,
+    },
+    {
+      id: 'govops',
+      labelKey: 'nav.govops',
+      fallback: isBn ? 'ই-জিপি ও এডিপি' : 'e-GP & ADP Hub',
+      icon: Briefcase,
       visible: true,
     },
     {

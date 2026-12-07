@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   X, Building2, Calendar, Clock,
   GitFork, ShieldCheck, Edit3, Trash2, CheckCircle2,
-  XCircle, AlertCircle, Lock
+  XCircle, AlertCircle, Lock, Printer, FileCheck2
 } from 'lucide-react';
 import { Proposal, User } from '../types';
 import { api } from '../api';
@@ -12,6 +12,7 @@ import {
   canEditProposal,
   canDeleteProposal,
   canApproveOrRejectProposal,
+  canManageProposalStatus,
 } from '../utils/rbac';
 import { useLanguage } from '../context/LanguageContext';
 
@@ -69,19 +70,60 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
     };
   }, [proposalId, user?.username, user?.role]);
 
-  if (!proposalId) return null;
-
   const proposal =
-    fetchedProposal && fetchedProposal.proposal_id === proposalId
+    proposalId && fetchedProposal && fetchedProposal.proposal_id === proposalId
       ? fetchedProposal
-      : initialProposal && initialProposal.proposal_id === proposalId
+      : proposalId && initialProposal && initialProposal.proposal_id === proposalId
       ? initialProposal
       : null;
+
+  const [eiaDraft, setEiaDraft] = useState(proposal?.eia_clearance || 'Pending');
+  const [landDraft, setLandDraft] = useState(proposal?.land_acquisition_status || 'Cleared');
+  const [finDraft, setFinDraft] = useState(Boolean(proposal?.finance_concurrence));
+  const [eirrDraft, setEirrDraft] = useState<number>(proposal?.eirr_pct ?? 14.8);
+  const [bcrDraft, setBcrDraft] = useState<number>(proposal?.bcr_ratio ?? 1.32);
+
+  const compKey = `${proposal?.proposal_id || ''}::${proposal?.eia_clearance || ''}::${proposal?.finance_concurrence}`;
+  const [prevCompKey, setPrevCompKey] = useState(compKey);
+  if (prevCompKey !== compKey) {
+    setPrevCompKey(compKey);
+    if (proposal) {
+      setEiaDraft(proposal.eia_clearance || 'Pending');
+      setLandDraft(proposal.land_acquisition_status || 'Cleared');
+      setFinDraft(Boolean(proposal.finance_concurrence));
+      setEirrDraft(proposal.eirr_pct ?? 14.8);
+      setBcrDraft(proposal.bcr_ratio ?? 1.32);
+    }
+  }
+
+  if (!proposalId) return null;
 
   const isCitizen = isCitizenRole(user);
   const allowEdit = !isCitizen && canEditProposal(user);
   const allowDelete = !isCitizen && canDeleteProposal(user);
+  const allowCompliance = !isCitizen && canManageProposalStatus(user);
   const allowApproveReject = !isCitizen && proposal && canApproveOrRejectProposal(user, proposal.cost);
+
+  const handleSaveCompliance = async () => {
+    if (!proposal || !allowCompliance) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      const updated = await api.updateProposalCompliance(proposal.proposal_id, {
+        eia_clearance: eiaDraft,
+        land_acquisition_status: landDraft,
+        finance_concurrence: finDraft,
+        eirr_pct: eirrDraft,
+        bcr_ratio: bcrDraft,
+      });
+      setFetchedProposal(updated);
+      onProposalMutated?.();
+    } catch (err: any) {
+      setActionError(err?.message || 'Compliance update failed.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
 
   const handleDelete = async () => {
     if (!proposal || !allowDelete) return;
@@ -187,13 +229,24 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
               </h2>
             </div>
 
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 transition flex-shrink-0"
-              aria-label="Close proposal modal"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex items-center space-x-2 flex-shrink-0">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="hidden sm:flex items-center space-x-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold transition cursor-pointer no-print"
+                title="Print Official DPP Brief"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print DPP</span>
+              </button>
+              <button
+                onClick={onClose}
+                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 transition flex-shrink-0"
+                aria-label="Close proposal modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
 
           {/* Body */}
@@ -374,6 +427,126 @@ export const ProposalDetailModal: React.FC<ProposalDetailModalProps> = ({
                     </p>
                   </div>
                 )}
+
+                {/* Pre-Approval Compliance & Economic Feasibility Checklist */}
+                <div className="p-4 rounded-xl bg-white dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center space-x-1.5">
+                      <FileCheck2 className="w-4 h-4 text-emerald-500" />
+                      <span>Pre-Approval Compliance &amp; Economic Appraisal</span>
+                    </h4>
+                    <span
+                      className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
+                        eiaDraft === 'Cleared' && landDraft !== 'DC NOC Pending' && finDraft
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+                          : 'bg-amber-100 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300'
+                      }`}
+                    >
+                      {eiaDraft === 'Cleared' && landDraft !== 'DC NOC Pending' && finDraft
+                        ? '✓ PEC Clearance Ready'
+                        : 'Clearances Pending'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">EIA / DoE</span>
+                      {allowCompliance ? (
+                        <select
+                          value={eiaDraft}
+                          onChange={(e) => setEiaDraft(e.target.value)}
+                          className="mt-0.5 w-full font-bold bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                        >
+                          <option value="Cleared">Cleared</option>
+                          <option value="In Review">In Review</option>
+                          <option value="Pending">Pending</option>
+                          <option value="Exempt">Exempt</option>
+                        </select>
+                      ) : (
+                        <strong className="text-slate-800 dark:text-slate-200">{eiaDraft}</strong>
+                      )}
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">Land NOC</span>
+                      {allowCompliance ? (
+                        <select
+                          value={landDraft}
+                          onChange={(e) => setLandDraft(e.target.value)}
+                          className="mt-0.5 w-full font-bold bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                        >
+                          <option value="Cleared">Cleared</option>
+                          <option value="DC NOC Pending">DC NOC Pending</option>
+                          <option value="Not Required">Not Required</option>
+                        </select>
+                      ) : (
+                        <strong className="text-slate-800 dark:text-slate-200">{landDraft}</strong>
+                      )}
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">Finance Concur.</span>
+                      {allowCompliance ? (
+                        <label className="mt-1 flex items-center space-x-1.5 font-bold cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={finDraft}
+                            onChange={(e) => setFinDraft(e.target.checked)}
+                            className="accent-emerald-600"
+                          />
+                          <span>{finDraft ? 'Obtained' : 'Pending'}</span>
+                        </label>
+                      ) : (
+                        <strong className={finDraft ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600'}>
+                          {finDraft ? 'Obtained' : 'Pending'}
+                        </strong>
+                      )}
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">EIRR (%)</span>
+                      {allowCompliance ? (
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={eirrDraft}
+                          onChange={(e) => setEirrDraft(Number(e.target.value))}
+                          className="mt-0.5 w-full font-mono font-bold bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                        />
+                      ) : (
+                        <strong className="font-mono text-emerald-600 dark:text-emerald-400">{eirrDraft}%</strong>
+                      )}
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800">
+                      <span className="text-[10px] text-slate-400 block">BCR Ratio</span>
+                      {allowCompliance ? (
+                        <input
+                          type="number"
+                          step="0.05"
+                          value={bcrDraft}
+                          onChange={(e) => setBcrDraft(Number(e.target.value))}
+                          className="mt-0.5 w-full font-mono font-bold bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                        />
+                      ) : (
+                        <strong className="font-mono text-indigo-600 dark:text-indigo-400">{bcrDraft}x</strong>
+                      )}
+                    </div>
+                  </div>
+
+                  {allowCompliance && (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={handleSaveCompliance}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition cursor-pointer disabled:opacity-50"
+                      >
+                        Save Compliance Gate
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 {/* RCPSP Recommended Schedule */}
                 <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">

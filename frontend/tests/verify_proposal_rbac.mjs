@@ -237,6 +237,101 @@ try {
   assert.throws(() => browserEngine.getProposalDetail(createdByLgd.proposal_id), /not found/i);
 
   console.log('[PASS] Citizen B multi-user rating average/count & Admin delete cleanup verified.');
+
+  // 8. Verify Gov Supply (e-GP Tenders, ADP Releases, DPP Compliance & GRS Dispatch) in browserEngine
+  setActiveUser(lgd);
+  const compTestProp = browserEngine.createProposal({
+    name: 'Supply Gate Test Corridor',
+    location: 'Banani',
+    exec: 'LGD',
+    cost: 48,
+    timespan: 2,
+    latitude: 23.79,
+    longitude: 90.40,
+    goal: 'Test pre-approval compliance gate',
+  });
+  const compUpdated = browserEngine.updateProposalCompliance(compTestProp.proposal_id, {
+    eia_clearance: 'Cleared',
+    land_acquisition_status: 'Cleared',
+    finance_concurrence: true,
+    eirr_pct: 17.5,
+    bcr_ratio: 1.55,
+  });
+  assert.equal(compUpdated.eia_clearance, 'Cleared');
+  assert.equal(compUpdated.finance_concurrence, true);
+
+  const sampleProjId = browserEngine.getProjects()[0]?.project_id;
+  assert.ok(sampleProjId, 'Expected at least one seeded project in browserEngine');
+  const sampleIssueId = browserEngine.getCivicIssues()[0]?.id;
+  assert.ok(sampleIssueId, 'Expected at least one seeded civic issue in browserEngine');
+
+  const tenderPkg = browserEngine.createTenderPackage({
+    package_code: 'LGD/OTM/TEST-01',
+    egp_tender_id: 'eGP-555111',
+    project_id: sampleProjId,
+    agency: 'LGD',
+    title: 'Banani Storm Drain Civil Package',
+    procurement_method: 'OTM',
+    official_estimate_cr: 19.5,
+  });
+  const tenderUpdated = browserEngine.updateTenderPackage(tenderPkg.id, {
+    stage: 'Work Order Active',
+    milestone_pct: 32.5,
+    ipc_billed_cr: 6.2,
+    contractor_name: 'Delta Engineers',
+  });
+  assert.equal(tenderUpdated.stage, 'Work Order Active');
+  assert.equal(tenderUpdated.milestone_pct, 32.5);
+
+  setActiveUser(mop);
+  const adpRel = browserEngine.createAdpRelease({
+    fiscal_year: 'FY 2025-26',
+    project_id: sampleProjId,
+    agency: 'LGD',
+    adp_allocation_cr: 30,
+    fund_released_cr: 24,
+    actual_disbursed_cr: 19,
+    go_reference: 'GO-TEST-2026',
+    tranche_label: 'Q3 Release',
+  });
+  assert.equal(adpRel.go_reference, 'GO-TEST-2026');
+
+  // Citizen blocked from compliance, tender & ADP writes + GRS status updates
+  setActiveUser(citizenA);
+  assert.throws(() => browserEngine.updateProposalCompliance(compTestProp.proposal_id, { finance_concurrence: false }), /Forbidden/i);
+  assert.throws(() => browserEngine.createTenderPackage({
+    package_code: 'CIT/01',
+    egp_tender_id: 'eGP-000',
+    agency: 'LGD',
+    title: 'Unauthorized',
+    procurement_method: 'OTM',
+    official_estimate_cr: 10,
+  }), /Forbidden/i);
+  assert.throws(() => browserEngine.createAdpRelease({
+    fiscal_year: 'FY 2025-26',
+    project_id: sampleProjId,
+    agency: 'LGD',
+    adp_allocation_cr: 10,
+    fund_released_cr: 5,
+    actual_disbursed_cr: 2,
+    tranche_label: 'Q1',
+  }), /Forbidden/i);
+  assert.throws(() => browserEngine.updateCivicIssueStatus(sampleIssueId, { status: 'Closed' }), /Forbidden/i);
+
+  // Citizen can escalate SLA; LGD/Admin can update status & clean up
+  const escIssue = browserEngine.escalateCivicIssue(sampleIssueId);
+  assert.equal(escIssue.escalated, true);
+
+  setActiveUser(admin);
+  const resolvedIssue = browserEngine.updateCivicIssueStatus(sampleIssueId, {
+    status: 'Under Investigation',
+    assigned_agency: 'LGD',
+    resolution_notes: 'Barricade dispatched',
+  });
+  assert.equal(resolvedIssue.status, 'Under Investigation');
+  browserEngine.deleteProposal(compTestProp.proposal_id);
+
+  console.log('[PASS] Gov Supply (DPP compliance, e-GP tenders, FY ADP releases & GRS SLA/dispatch) RBAC verified.');
   console.log('ALL FRONTEND RBAC + BROWSER ENGINE TESTS PASSED.');
 } finally {
   await vite.close();

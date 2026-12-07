@@ -39,7 +39,7 @@ const vite = await createServer({
   root: frontendRoot,
   server: { middlewareMode: true, watch: null },
   ssr: {
-    external: ['react', 'react-dom', 'react-dom/server', 'lucide-react'],
+    external: ['react', 'react-dom', 'react-dom/server', 'lucide-react', 'firebase', 'firebase/app', 'firebase/auth', 'firebase/firestore'],
   },
   appType: 'custom',
   logLevel: 'silent',
@@ -55,6 +55,8 @@ try {
   const { ProposalEditModal } = await vite.ssrLoadModule('/src/components/ProposalEditModal.tsx');
   const { ProposalRatingWidget } = await vite.ssrLoadModule('/src/components/ProposalRatingWidget.tsx');
   const { QuickLoginModal } = await vite.ssrLoadModule('/src/components/QuickLoginModal.tsx');
+  const { GovOpsConsole } = await vite.ssrLoadModule('/src/components/GovOpsConsole.tsx');
+  const { AdminAuditConsole } = await vite.ssrLoadModule('/src/components/AdminAuditConsole.tsx');
 
   const wrap = (node) =>
     renderToStaticMarkup(
@@ -288,9 +290,46 @@ try {
   );
   assert.ok(quickLoginHtml.includes('Citizen A (Public Portal)'));
   assert.ok(quickLoginHtml.includes('Citizen B (Public Portal)'));
+  assert.ok(quickLoginHtml.includes('Firebase Live Auth'));
+  assert.ok(quickLoginHtml.includes('Demo Quick Role Switcher'));
   assert.ok(quickLoginHtml.includes('Sign Out (Guest View)'));
 
-  console.log('[PASS] ProposalDetailModal, ProposalEditModal, ProposalRatingWidget, QuickLoginModal UI RBAC verified.');
+  // 5. Verify DPP Compliance Gate + Print Button + Nav Supply Tab + GovOpsConsole RBAC + Admin Firebase Directory
+  assert.ok(navCitizenA.includes('e-GP &amp; ADP Hub'));
+  assert.ok(detailCitizenRated.includes('Pre-Approval Compliance'));
+  assert.ok(detailCitizenRated.includes('Print DPP'));
+  assert.ok(!detailCitizenRated.includes('Save Compliance Gate'));
+  assert.ok(detailAdmin.includes('Save Compliance Gate'));
+
+  const govOpsCitizen = wrap(
+    React.createElement(GovOpsConsole, {
+      user: citizenA,
+      projects: [],
+      agencies: sampleAgencies,
+    })
+  );
+  assert.ok(govOpsCitizen.includes('Public Supply Transparency Portal'));
+  assert.ok(!govOpsCitizen.includes('Register e-GP Tender Package'));
+
+  const govOpsLgd = wrap(
+    React.createElement(GovOpsConsole, {
+      user: lgd,
+      projects: [],
+      agencies: sampleAgencies,
+    })
+  );
+  assert.ok(govOpsLgd.includes('Register e-GP Tender Package'));
+
+  const adminConsoleHtml = wrap(
+    React.createElement(AdminAuditConsole, {
+      user: admin,
+      agencies: sampleAgencies,
+      onRefreshNeeded: () => {},
+    })
+  );
+  assert.ok(adminConsoleHtml.includes('Firebase Users &amp; Officer Clearance Directory'));
+
+  console.log('[PASS] ProposalDetailModal, ProposalEditModal, ProposalRatingWidget, QuickLoginModal, GovOpsConsole & AdminAuditConsole UI RBAC verified.');
   console.log('ALL FRONTEND UI COMPONENT RBAC & RATING ASSERTIONS PASSED.');
 } finally {
   await vite.close();
