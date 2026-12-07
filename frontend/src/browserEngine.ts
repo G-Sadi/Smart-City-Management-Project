@@ -4,13 +4,15 @@ import {
 } from './data/initialData';
 import {
   Project, ProjectDetail, Proposal, ProposalUpdateInput, ProposalRatingResponse,
+  ProposalComplianceUpdateInput,
   ComponentItem, Agency,
   ConstraintItem, IngestionAudit, AnalyticsOverview,
   PlannedVsProjectedSeries, LocationDistribution,
   AIAdvisorResponse, TimeframeSuggestion, CitizenFeedback, User,
   AlgorithmBenchmark, DependencyDAGData, DBStatus, SanitizationAuditItem,
   ReasoningTrace, GenerativeMetricPill, GenerativeSeverityItem, WhatIfSimulationResult,
-  ProjectRiskForecast, CivicIssue, AuditChainEntry, AuditVerificationResult, ScaleBenchmarkResult,
+  ProjectRiskForecast, CivicIssue, CivicIssueStatusUpdateInput, AuditChainEntry, AuditVerificationResult, ScaleBenchmarkResult,
+  TenderPackage, TenderCreateInput, TenderUpdateInput, AdpRelease, AdpReleaseCreateInput,
   CivicIssueCategory
 } from './types';
 import { calculateProjectRiskForecast } from './riskEngine';
@@ -36,6 +38,8 @@ const STORAGE_KEYS = {
   AUDITS: 'civicgrid_browser_audits',
   CIVIC_ISSUES: 'civicgrid_browser_civic_issues',
   AUDIT_CHAIN: 'civicgrid_browser_audit_chain',
+  TENDERS: 'civicgrid_browser_tenders',
+  ADP_RELEASES: 'civicgrid_browser_adp_releases',
 };
 
 interface StoredProposalRating {
@@ -106,6 +110,8 @@ class BrowserEngine {
   private audits: IngestionAudit[] = [];
   private civicIssues: CivicIssue[] = [];
   private auditChain: AuditChainEntry[] = [];
+  private tenders: TenderPackage[] = [];
+  private adpReleases: AdpRelease[] = [];
 
   constructor() {
     this.initData();
@@ -220,6 +226,30 @@ class BrowserEngine {
       this.auditChain = this.loadDefaultAuditChain();
     }
 
+    // e-GP Tenders
+    const savedTenders = getStorage(STORAGE_KEYS.TENDERS);
+    if (savedTenders) {
+      try {
+        this.tenders = JSON.parse(savedTenders);
+      } catch {
+        this.tenders = this.loadDefaultTenders();
+      }
+    } else {
+      this.tenders = this.loadDefaultTenders();
+    }
+
+    // FY ADP Fund Releases
+    const savedAdp = getStorage(STORAGE_KEYS.ADP_RELEASES);
+    if (savedAdp) {
+      try {
+        this.adpReleases = JSON.parse(savedAdp);
+      } catch {
+        this.adpReleases = this.loadDefaultAdpReleases();
+      }
+    } else {
+      this.adpReleases = this.loadDefaultAdpReleases();
+    }
+
     // Recalculate schedules & rollups on init
     this.recalculateAllSchedules();
   }
@@ -330,6 +360,8 @@ class BrowserEngine {
     localStorage.setItem(STORAGE_KEYS.FEEDBACKS, JSON.stringify(this.feedbacks));
     localStorage.setItem(STORAGE_KEYS.CIVIC_ISSUES, JSON.stringify(this.civicIssues));
     localStorage.setItem(STORAGE_KEYS.AUDIT_CHAIN, JSON.stringify(this.auditChain));
+    localStorage.setItem(STORAGE_KEYS.TENDERS, JSON.stringify(this.tenders));
+    localStorage.setItem(STORAGE_KEYS.ADP_RELEASES, JSON.stringify(this.adpReleases));
   }
 
   private getActiveUser(): User | null {
@@ -364,7 +396,88 @@ class BrowserEngine {
       average_rating: avg,
       rating_count: count,
       user_rating: userRating,
+      eia_clearance: p.eia_clearance || (p.cost > 50 ? 'In Review' : 'Cleared'),
+      land_acquisition_status: p.land_acquisition_status || 'Cleared',
+      finance_concurrence: p.finance_concurrence ?? (p.status === 'Approved'),
+      eirr_pct: p.eirr_pct ?? 15.2,
+      bcr_ratio: p.bcr_ratio ?? 1.38,
     };
+  }
+
+  private loadDefaultTenders(): TenderPackage[] {
+    const top = [...this.projects].sort((a, b) => b.cost - a.cost).slice(0, 6);
+    const stages = ['Work Order Active', 'NOA Issued', 'Evaluation', 'NIT Published', 'Completed', 'Work Order Active'];
+    const methods = ['OTM', 'OTM', 'RFP', 'LTM', 'OTM', 'RFP'];
+    const contractors = [
+      'Dhaka Metro Civil Works Ltd.',
+      'Bengal Infrastructure Consortium',
+      'Padma Urban Engineering JV',
+      'Savar Eco-Drain Builders',
+      'Delta Bridge & Transit Co.',
+      'Karnafuli Smart Systems Ltd.',
+    ];
+    return top.map((p, idx) => {
+      const est = Number(Math.max(2, p.cost * 0.42).toFixed(2));
+      const awarded = ['Work Order Active', 'NOA Issued', 'Completed'].includes(stages[idx])
+        ? Number((est * 0.96).toFixed(2))
+        : null;
+      const milestone =
+        stages[idx] === 'Completed'
+          ? 100
+          : stages[idx] === 'Work Order Active'
+          ? Number(Math.min(92, Math.max(18, p.completion || 28)).toFixed(1))
+          : 0;
+      const billed = awarded ? Number(((awarded * milestone) / 100).toFixed(2)) : 0;
+      return {
+        id: `pkg_${p.project_id}_${idx + 1}`,
+        package_code: `${p.exec}/${methods[idx]}/2026-W0${idx + 1}`,
+        egp_tender_id: `eGP-${984100 + idx * 137}`,
+        project_id: p.project_id,
+        project_name: p.name,
+        agency: p.exec,
+        title: `${p.name} — Civil & Electro-Mechanical Lot-${idx + 1}`,
+        procurement_method: methods[idx],
+        official_estimate_cr: est,
+        contract_value_cr: awarded,
+        contractor_name: awarded ? contractors[idx] : null,
+        performance_security_pct: 10.0,
+        stage: stages[idx],
+        milestone_pct: milestone,
+        ipc_billed_cr: billed,
+        awarded_date: awarded ? '2025-08-15' : null,
+        updated_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+      };
+    });
+  }
+
+  private loadDefaultAdpReleases(): AdpRelease[] {
+    const top = [...this.projects].sort((a, b) => b.cost - a.cost).slice(0, 6);
+    return top.map((p, idx) => {
+      const alloc = Number(Math.max(4, p.cost / Math.max(1, p.timespan || 2)).toFixed(2));
+      const rel = Number((alloc * (idx % 2 === 0 ? 0.95 : 0.72)).toFixed(2));
+      const disb = Number((rel * (idx !== 2 ? 0.88 : 0.45)).toFixed(2));
+      const esc = p.cost > 0 ? Number((((p.actual_cost - p.cost) / p.cost) * 100).toFixed(1)) : 0;
+      return {
+        id: `adp_${p.project_id}_2526`,
+        fiscal_year: 'FY 2025-26',
+        project_id: p.project_id,
+        project_name: p.name,
+        project_cost_cr: p.cost,
+        project_actual_cost_cr: p.actual_cost,
+        cost_escalation_pct: Math.max(0, esc),
+        agency: p.exec,
+        adp_allocation_cr: alloc,
+        fund_released_cr: rel,
+        actual_disbursed_cr: disb,
+        go_reference: `GO-27.00.0000.041.26-${108 + idx}`,
+        tranche_label: 'Q1-Q3 Combined Tranche',
+        rdpp_status: esc > 15 || p.status === 'Delayed' ? 'RDPP Review Required' : 'Within DPP Limit',
+        remarks: 'Aligned with Finance Division & Planning Commission ADP ceiling.',
+        release_date: '2026-01-18',
+        created_at: new Date().toISOString(),
+      };
+    });
   }
 
   private loadDefaultCivicIssues(): CivicIssue[] {
@@ -382,6 +495,10 @@ class BrowserEngine {
         longitude: 90.3687,
         upvotes: 42,
         status: 'Open',
+        assigned_agency: 'LGD',
+        sla_hours: 72,
+        sla_due_at: new Date(Date.now() + 3600000 * 48).toISOString(),
+        escalated: false,
         created_at: new Date(Date.now() - 3600000 * 24).toISOString(),
       },
       {
@@ -395,7 +512,12 @@ class BrowserEngine {
         latitude: 23.8759,
         longitude: 90.3795,
         upvotes: 31,
-        status: 'Open',
+        status: 'Assigned',
+        assigned_agency: 'LGD',
+        sla_hours: 72,
+        sla_due_at: new Date(Date.now() + 3600000 * 54).toISOString(),
+        escalated: false,
+        resolution_notes: 'Pump crew mobilized to Sector 11 sump.',
         created_at: new Date(Date.now() - 3600000 * 18).toISOString(),
       },
       {
@@ -410,6 +532,11 @@ class BrowserEngine {
         longitude: 90.4078,
         upvotes: 27,
         status: 'Under Investigation',
+        assigned_agency: 'PWD',
+        sla_hours: 48,
+        sla_due_at: new Date(Date.now() - 3600000 * 2).toISOString(),
+        escalated: true,
+        resolution_notes: 'Safety inspector dispatched for immediate reflective fencing.',
         created_at: new Date(Date.now() - 3600000 * 48).toISOString(),
       },
       {
@@ -424,6 +551,10 @@ class BrowserEngine {
         longitude: 90.4172,
         upvotes: 19,
         status: 'Open',
+        assigned_agency: 'LGD',
+        sla_hours: 120,
+        sla_due_at: new Date(Date.now() + 3600000 * 48).toISOString(),
+        escalated: false,
         created_at: new Date(Date.now() - 3600000 * 72).toISOString(),
       },
     ];
@@ -2470,11 +2601,20 @@ class BrowserEngine {
   public async createCivicIssue(issue: Partial<CivicIssue>): Promise<CivicIssue> {
     const proj = this.projects.find(p => p.project_id === issue.project_id);
     const newId = `issue_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const slaMap: Record<string, number> = {
+      'Safety Hazard': 48,
+      Waterlogging: 72,
+      'Traffic Bottleneck': 72,
+      'Work Stalled': 120,
+      'Road Damage': 168,
+    };
+    const cat = issue.category || 'Traffic Bottleneck';
+    const slaHours = slaMap[cat] || 72;
     const newIssue: CivicIssue = {
       id: newId,
       project_id: issue.project_id || (this.projects[0]?.project_id || 'proj0001'),
       project_name: proj ? proj.name : (issue.project_name || 'Dhaka Corridor Project'),
-      category: issue.category || 'Traffic Bottleneck',
+      category: cat,
       description: issue.description || 'Public infrastructure disruption reported.',
       citizen_name: issue.citizen_name || 'Anonymous Citizen',
       citizen_phone: issue.citizen_phone,
@@ -2484,7 +2624,12 @@ class BrowserEngine {
       photo_url: issue.photo_url,
       upvotes: 1,
       status: 'Open',
+      assigned_agency: proj?.exec || 'LGD',
+      sla_hours: slaHours,
+      sla_due_at: new Date(Date.now() + slaHours * 3600000).toISOString(),
+      escalated: false,
       created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
     };
     this.civicIssues.unshift(newIssue);
     this.saveState();
@@ -2504,6 +2649,172 @@ class BrowserEngine {
     issue.upvotes = (issue.upvotes || 0) + 1;
     this.saveState();
     return { id: issue.id, upvotes: issue.upvotes, message: 'Upvoted successfully' };
+  }
+
+  public updateCivicIssueStatus(issueId: string, updates: CivicIssueStatusUpdateInput): CivicIssue {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser) || !canManageProposalStatus(activeUser)) {
+      throw new Error('Forbidden: Only executing officers or System Admin may update GRS ticket statuses.');
+    }
+    const issue = this.civicIssues.find(i => i.id === issueId);
+    if (!issue) throw new Error(`Civic issue ${issueId} not found.`);
+    issue.status = updates.status;
+    if (updates.assigned_agency !== undefined) issue.assigned_agency = updates.assigned_agency;
+    if (updates.resolution_notes !== undefined) issue.resolution_notes = updates.resolution_notes;
+    issue.updated_by = activeUser?.username || 'officer';
+    issue.updated_at = new Date().toISOString();
+    this.saveState();
+    this.appendAuditLog('GRS_ISSUE_STATUS_UPDATED', issue.updated_by, `Ticket ${issueId} moved to ${issue.status}`);
+    return { ...issue };
+  }
+
+  public escalateCivicIssue(issueId: string): CivicIssue {
+    const issue = this.civicIssues.find(i => i.id === issueId);
+    if (!issue) throw new Error(`Civic issue ${issueId} not found.`);
+    issue.escalated = true;
+    issue.upvotes = (issue.upvotes || 1) + 1;
+    issue.updated_at = new Date().toISOString();
+    this.saveState();
+    this.appendAuditLog('GRS_SLA_ESCALATION', 'CITIZEN_PORTAL', `Escalated issue ${issueId} (${issue.category})`);
+    return { ...issue };
+  }
+
+  public updateProposalCompliance(id: string, updates: ProposalComplianceUpdateInput): Proposal {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser) || !canManageProposalStatus(activeUser)) {
+      throw new Error('Forbidden: Citizens have read-only access and cannot modify DPP compliance clearances.');
+    }
+    const prop = this.proposals.find(p => p.proposal_id === id);
+    if (!prop) throw new Error(`Proposal ${id} not found.`);
+    if (updates.eia_clearance !== undefined) prop.eia_clearance = updates.eia_clearance;
+    if (updates.land_acquisition_status !== undefined) prop.land_acquisition_status = updates.land_acquisition_status;
+    if (updates.finance_concurrence !== undefined) prop.finance_concurrence = updates.finance_concurrence;
+    if (updates.eirr_pct !== undefined) prop.eirr_pct = updates.eirr_pct;
+    if (updates.bcr_ratio !== undefined) prop.bcr_ratio = updates.bcr_ratio;
+    this.saveState();
+    this.appendAuditLog(
+      'PROPOSAL_COMPLIANCE_UPDATED',
+      activeUser?.username || 'officer',
+      `Updated compliance clearances for ${id}`
+    );
+    return this.enrichProposal(prop, getActiveUserId(activeUser));
+  }
+
+  // --- e-GP Procurement & Tenders ---
+  public getTenders(params?: { agency?: string; stage?: string }): TenderPackage[] {
+    return this.tenders.filter(t => {
+      if (params?.agency && t.agency !== params.agency) return false;
+      if (params?.stage && t.stage !== params.stage) return false;
+      return true;
+    });
+  }
+
+  public createTenderPackage(data: TenderCreateInput): TenderPackage {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser) || !canCreateProposal(activeUser)) {
+      throw new Error('Forbidden: Only SYSADMIN or Executing Agency officials can register e-GP tenders.');
+    }
+    const proj = data.project_id ? this.projects.find(p => p.project_id === data.project_id) : undefined;
+    const pkg: TenderPackage = {
+      id: `pkg_${Date.now().toString(36)}`,
+      package_code: data.package_code.trim(),
+      egp_tender_id: data.egp_tender_id.trim(),
+      project_id: data.project_id || null,
+      project_name: proj?.name || data.project_id || null,
+      proposal_id: data.proposal_id || null,
+      agency: data.agency.trim(),
+      title: data.title.trim(),
+      procurement_method: data.procurement_method || 'OTM',
+      official_estimate_cr: data.official_estimate_cr,
+      contract_value_cr: data.contract_value_cr ?? null,
+      contractor_name: data.contractor_name || null,
+      performance_security_pct: data.performance_security_pct ?? 10,
+      stage: data.stage || 'NIT Published',
+      milestone_pct: data.milestone_pct ?? 0,
+      ipc_billed_cr: data.ipc_billed_cr ?? 0,
+      awarded_date: data.awarded_date || null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    this.tenders.unshift(pkg);
+    this.saveState();
+    this.appendAuditLog('EGP_TENDER_CREATED', activeUser?.username || 'officer', `Created tender ${pkg.package_code}`);
+    return pkg;
+  }
+
+  public updateTenderPackage(id: string, updates: TenderUpdateInput): TenderPackage {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser) || !canEditProposal(activeUser)) {
+      throw new Error('Forbidden: Only SYSADMIN or Executing Agency officials can update e-GP tenders.');
+    }
+    const pkg = this.tenders.find(t => t.id === id);
+    if (!pkg) throw new Error(`Tender ${id} not found.`);
+    Object.assign(pkg, updates, { updated_at: new Date().toISOString() });
+    this.saveState();
+    this.appendAuditLog('EGP_TENDER_UPDATED', activeUser?.username || 'officer', `Updated tender ${pkg.egp_tender_id}`);
+    return { ...pkg };
+  }
+
+  // --- FY ADP Fund Releases & RDPP Alerts ---
+  public getAdpReleases(params?: { fiscal_year?: string; agency?: string }): AdpRelease[] {
+    const projMap = new Map(this.projects.map(p => [p.project_id, p]));
+    return this.adpReleases
+      .filter(r => {
+        if (params?.fiscal_year && r.fiscal_year !== params.fiscal_year) return false;
+        if (params?.agency && r.agency !== params.agency) return false;
+        return true;
+      })
+      .map(r => {
+        const p = projMap.get(r.project_id);
+        const costCr = p?.cost || r.project_cost_cr || 0;
+        const actualCr = p?.actual_cost || r.project_actual_cost_cr || 0;
+        const esc = costCr > 0 ? Number((((actualCr - costCr) / costCr) * 100).toFixed(1)) : 0;
+        return {
+          ...r,
+          project_name: p?.name || r.project_name || r.project_id,
+          project_cost_cr: costCr,
+          project_actual_cost_cr: actualCr,
+          cost_escalation_pct: Math.max(0, esc),
+          rdpp_status: esc > 15 || p?.status === 'Delayed' ? 'RDPP Review Required' : r.rdpp_status || 'Within DPP Limit',
+        };
+      });
+  }
+
+  public createAdpRelease(data: AdpReleaseCreateInput): AdpRelease {
+    const activeUser = this.getActiveUser();
+    if (!isAuthenticatedUser(activeUser) || !canManageProposalStatus(activeUser)) {
+      throw new Error('Forbidden: Only Planning/Executing Officials or Admin may record FY ADP fund releases.');
+    }
+    const proj = this.projects.find(p => p.project_id === data.project_id);
+    if (!proj) throw new Error(`Project ${data.project_id} not found.`);
+    const esc = proj.cost > 0 ? Number((((proj.actual_cost - proj.cost) / proj.cost) * 100).toFixed(1)) : 0;
+    const rel: AdpRelease = {
+      id: `adp_${Date.now().toString(36)}`,
+      fiscal_year: data.fiscal_year,
+      project_id: data.project_id,
+      project_name: proj.name,
+      project_cost_cr: proj.cost,
+      project_actual_cost_cr: proj.actual_cost,
+      cost_escalation_pct: Math.max(0, esc),
+      agency: data.agency,
+      adp_allocation_cr: data.adp_allocation_cr,
+      fund_released_cr: data.fund_released_cr,
+      actual_disbursed_cr: data.actual_disbursed_cr,
+      go_reference: data.go_reference || null,
+      tranche_label: data.tranche_label,
+      rdpp_status: esc > 15 || proj.status === 'Delayed' ? 'RDPP Review Required' : 'Within DPP Limit',
+      remarks: data.remarks || null,
+      release_date: data.release_date || formatDate(new Date()),
+      created_at: new Date().toISOString(),
+    };
+    this.adpReleases.unshift(rel);
+    this.saveState();
+    this.appendAuditLog(
+      'ADP_FUND_RELEASED',
+      activeUser?.username || 'officer',
+      `Recorded ${rel.fiscal_year} release ${rel.fund_released_cr} Cr Tk for ${rel.project_id}`
+    );
+    return rel;
   }
 
   // --- Governance & Audit Chain ---

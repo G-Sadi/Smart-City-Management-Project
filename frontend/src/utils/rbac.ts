@@ -84,6 +84,22 @@ export function canAccessApprovalsPortal(user: User | null | undefined): boolean
   return isAuthenticatedUser(user) && (isAdminRole(user) || isApproverRole(user) || isExecRole(user));
 }
 
+export function canManageTenders(user: User | null | undefined): boolean {
+  return isAuthenticatedUser(user) && (isAdminRole(user) || isExecRole(user));
+}
+
+export function canManageAdpReleases(user: User | null | undefined): boolean {
+  return isAuthenticatedUser(user) && (isAdminRole(user) || isExecRole(user) || isApproverRole(user));
+}
+
+export function canUpdateCivicIssueStatus(user: User | null | undefined): boolean {
+  return isAuthenticatedUser(user) && (isAdminRole(user) || isExecRole(user) || isApproverRole(user));
+}
+
+export function canUpdateProposalCompliance(user: User | null | undefined): boolean {
+  return isAuthenticatedUser(user) && (isAdminRole(user) || isExecRole(user) || isApproverRole(user));
+}
+
 export function getAllowedStatusTransitions(user: User | null | undefined): string[] {
   if (isAdminRole(user)) {
     return ['Pending', 'Under Review', 'Revision Requested', 'Approved', 'Rejected', 'Withdrawn'];

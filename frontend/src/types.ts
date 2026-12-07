@@ -71,6 +71,19 @@ export interface Proposal {
   average_rating?: number | null;
   rating_count?: number;
   user_rating?: number | null;
+  eia_clearance?: 'Cleared' | 'In Review' | 'Pending' | 'Exempt' | string;
+  land_acquisition_status?: 'Cleared' | 'DC NOC Pending' | 'Not Required' | string;
+  finance_concurrence?: boolean;
+  eirr_pct?: number;
+  bcr_ratio?: number;
+}
+
+export interface ProposalComplianceUpdateInput {
+  eia_clearance?: string;
+  land_acquisition_status?: string;
+  finance_concurrence?: boolean;
+  eirr_pct?: number;
+  bcr_ratio?: number;
 }
 
 export interface ProposalUpdateInput {
@@ -347,9 +360,37 @@ export interface AIAdvisorResponse {
 export interface User {
   user_id?: string;
   username: string;
+  email?: string;
+  displayName?: string;
   role: 'SYSADMIN' | 'ECNEC' | 'MOP' | 'EXEC' | 'APP' | string;
   committee?: string;
   agency?: string;
+  auth_provider?: 'firebase' | 'fastapi' | 'sandbox' | string;
+  photoURL?: string;
+}
+
+export interface FirebaseUserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'SYSADMIN' | 'ECNEC' | 'MOP' | 'EXEC' | 'APP' | string;
+  agency?: string | null;
+  committee?: string | null;
+  verified: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RoleElevationRequest {
+  uid: string;
+  email: string;
+  displayName: string;
+  requestedRole: 'EXEC' | 'MOP' | 'ECNEC' | 'SYSADMIN' | string;
+  requestedAgency?: string | null;
+  designation?: string;
+  status: 'Pending' | 'Approved' | 'Rejected';
+  createdAt?: string;
+  reviewedBy?: string;
 }
 
 // ----------------- Predictive Risk & Overrun Types -----------------
@@ -426,8 +467,112 @@ export interface CivicIssue {
   photo_url?: string;
   upvotes: number;
   has_upvoted?: boolean;
-  status: 'Open' | 'Under Investigation' | 'Remediated';
+  status: 'Open' | 'Assigned' | 'Under Investigation' | 'Remediated' | 'Closed' | string;
+  assigned_agency?: string;
+  sla_hours?: number;
+  sla_due_at?: string;
+  escalated?: boolean;
+  resolution_notes?: string;
+  updated_by?: string;
+  updated_at?: string;
   created_at: string;
+}
+
+export interface CivicIssueStatusUpdateInput {
+  status: string;
+  assigned_agency?: string;
+  resolution_notes?: string;
+}
+
+// ----------------- Government Supply: e-GP Tenders & FY ADP Ledger -----------------
+export type TenderStage =
+  | 'NIT Published'
+  | 'Evaluation'
+  | 'NOA Issued'
+  | 'Work Order Active'
+  | 'Completed'
+  | 'Terminated';
+
+export interface TenderPackage {
+  id: string;
+  package_code: string;
+  egp_tender_id: string;
+  project_id?: string | null;
+  project_name?: string | null;
+  proposal_id?: string | null;
+  agency: string;
+  title: string;
+  procurement_method: 'OTM' | 'LTM' | 'RFP' | 'DPM' | string;
+  official_estimate_cr: number;
+  contract_value_cr?: number | null;
+  contractor_name?: string | null;
+  performance_security_pct: number;
+  stage: TenderStage | string;
+  milestone_pct: number;
+  ipc_billed_cr: number;
+  awarded_date?: string | null;
+  updated_at?: string;
+  created_at?: string;
+}
+
+export interface TenderCreateInput {
+  package_code: string;
+  egp_tender_id: string;
+  project_id?: string;
+  proposal_id?: string;
+  agency: string;
+  title: string;
+  procurement_method: string;
+  official_estimate_cr: number;
+  contract_value_cr?: number;
+  contractor_name?: string;
+  performance_security_pct?: number;
+  stage?: string;
+  milestone_pct?: number;
+  ipc_billed_cr?: number;
+  awarded_date?: string;
+}
+
+export interface TenderUpdateInput {
+  stage?: string;
+  contractor_name?: string;
+  contract_value_cr?: number;
+  milestone_pct?: number;
+  ipc_billed_cr?: number;
+  performance_security_pct?: number;
+}
+
+export interface AdpRelease {
+  id: string;
+  fiscal_year: string;
+  project_id: string;
+  project_name?: string;
+  project_cost_cr?: number;
+  project_actual_cost_cr?: number;
+  cost_escalation_pct: number;
+  agency: string;
+  adp_allocation_cr: number;
+  fund_released_cr: number;
+  actual_disbursed_cr: number;
+  go_reference?: string | null;
+  tranche_label: string;
+  rdpp_status: 'Within DPP Limit' | 'RDPP Review Required' | '1st RDPP Approved' | string;
+  remarks?: string | null;
+  release_date: string;
+  created_at?: string;
+}
+
+export interface AdpReleaseCreateInput {
+  fiscal_year: string;
+  project_id: string;
+  agency: string;
+  adp_allocation_cr: number;
+  fund_released_cr: number;
+  actual_disbursed_cr: number;
+  go_reference?: string;
+  tranche_label: string;
+  remarks?: string;
+  release_date?: string;
 }
 
 // ----------------- Immutable Audit Chain Types -----------------

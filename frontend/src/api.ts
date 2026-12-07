@@ -1,13 +1,31 @@
 import {
   Project, ProjectDetail, Proposal, ProposalUpdateInput, ProposalRatingResponse,
+  ProposalComplianceUpdateInput,
   ComponentItem, Agency,
   ConstraintItem, IngestionAudit, AnalyticsOverview,
   PlannedVsProjectedSeries, LocationDistribution,
   AIAdvisorResponse, AIStatusResponse, TimeframeSuggestion, User,
   AlgorithmBenchmark, DependencyDAGData, DBStatus,
-  ProjectRiskForecast, CivicIssue, AuditChainEntry, AuditVerificationResult, ScaleBenchmarkResult
+  ProjectRiskForecast, CivicIssue, CivicIssueStatusUpdateInput, AuditChainEntry, AuditVerificationResult, ScaleBenchmarkResult,
+  TenderPackage, TenderCreateInput, TenderUpdateInput, AdpRelease, AdpReleaseCreateInput
 } from './types';
 import { browserEngine } from './browserEngine';
+import { signOutFirebaseSession } from './lib/firebaseAuthService';
+import {
+  isFirestoreActiveForWrite,
+  isFirestoreReadable,
+  listProposalsFromFirestore,
+  rateProposalInFirestore,
+  updateProposalInFirestore,
+  updateProposalComplianceInFirestore,
+  deleteProposalInFirestore,
+  syncProposalToFirestore,
+  createTenderInFirestore,
+  updateTenderInFirestore,
+  createAdpReleaseInFirestore,
+  syncCivicIssueToFirestore,
+  updateCivicIssueInFirestore,
+} from './lib/firestoreStore';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
@@ -187,6 +205,7 @@ export const api = {
     localStorage.removeItem('civicgrid_user');
     localStorage.removeItem('samurai_token');
     localStorage.removeItem('samurai_user');
+    signOutFirebaseSession().catch(() => {});
   },
 
   // Projects
@@ -262,6 +281,33 @@ export const api = {
         console.warn('Backend getProposals failed, falling back to browser engine', err);
       }
     }
+    if (isFirestoreReadable()) {
+      try {
+        const savedRaw = localStorage.getItem('civicgrid_user');
+        const activeUser = savedRaw ? (JSON.parse(savedRaw) as User) : null;
+        const fsRows = await listProposalsFromFirestore(activeUser?.user_id || activeUser?.username || null);
+        if (fsRows && fsRows.length > 0) {
+          return fsRows.filter(p => {
+            if (params?.authority && p.approving_authority !== params.authority) return false;
+            if (params?.agency && p.exec !== params.agency) return false;
+            if (params?.status && p.status !== params.status) return false;
+            if (params?.location && !p.location.toLowerCase().includes(params.location.toLowerCase())) return false;
+            if (params?.search) {
+              const q = params.search.toLowerCase();
+              return (
+                p.name.toLowerCase().includes(q) ||
+                p.proposal_id.toLowerCase().includes(q) ||
+                p.location.toLowerCase().includes(q) ||
+                p.exec.toLowerCase().includes(q)
+              );
+            }
+            return true;
+          });
+        }
+      } catch {
+        // fallback cleanly to browser engine
+      }
+    }
     return browserEngine.getProposals(params);
   },
 
@@ -311,75 +357,126 @@ export const api = {
   }): Promise<Proposal> => {
     if (await checkBackendHealth()) {
       try {
-        return await request<Proposal>('/proposals', {
+        const created = await request<Proposal>('/proposals', {
           method: 'POST',
           body: JSON.stringify(data),
         });
+        syncProposalToFirestore(created).catch(() => {});
+        return created;
       } catch (err) {
         if (isClientRejection(err)) throw err;
         console.warn('Backend createProposal failed, falling back to browser engine', err);
       }
     }
-    return browserEngine.createProposal(data);
+    const localCreated = browserEngine.createProposal(data);
+    syncProposalToFirestore(localCreated).catch(() => {});
+    return localCreated;
   },
 
   updateProposal: async (id: string, updates: ProposalUpdateInput): Promise<Proposal> => {
     if (await checkBackendHealth()) {
       try {
-        return await request<Proposal>(`/proposals/${id}`, {
+        const updated = await request<Proposal>(`/proposals/${id}`, {
           method: 'PUT',
           body: JSON.stringify(updates),
         });
+        updateProposalInFirestore(id, updates).catch(() => {});
+        return updated;
       } catch (err) {
         if (isClientRejection(err)) throw err;
         console.warn('Backend updateProposal failed, falling back to browser engine', err);
       }
     }
-    return browserEngine.updateProposal(id, updates);
+    const localUpdated = browserEngine.updateProposal(id, updates);
+    updateProposalInFirestore(id, updates).catch(() => {});
+    return localUpdated;
   },
 
   updateProposalStatus: async (id: string, status: string, review_notes?: string): Promise<Proposal> => {
     if (await checkBackendHealth()) {
       try {
-        return await request<Proposal>(`/proposals/${id}/status`, {
+        const updated = await request<Proposal>(`/proposals/${id}/status`, {
           method: 'PATCH',
           body: JSON.stringify({ status, review_notes }),
         });
+        updateProposalInFirestore(id, { status, review_notes }).catch(() => {});
+        return updated;
       } catch (err) {
         if (isClientRejection(err)) throw err;
         console.warn('Backend updateProposalStatus failed, falling back to browser engine', err);
       }
     }
-    return browserEngine.updateProposalStatus(id, status, review_notes);
+    const localUpdated = browserEngine.updateProposalStatus(id, status, review_notes);
+    updateProposalInFirestore(id, { status, review_notes }).catch(() => {});
+    return localUpdated;
   },
 
   deleteProposal: async (id: string): Promise<{ message: string; proposal_id: string }> => {
     if (await checkBackendHealth()) {
       try {
-        return await request<{ message: string; proposal_id: string }>(`/proposals/${id}`, {
+        const res = await request<{ message: string; proposal_id: string }>(`/proposals/${id}`, {
           method: 'DELETE',
         });
+        deleteProposalInFirestore(id).catch(() => {});
+        return res;
       } catch (err) {
         if (isClientRejection(err)) throw err;
         console.warn('Backend deleteProposal failed, falling back to browser engine', err);
       }
     }
-    return browserEngine.deleteProposal(id);
+    const localDeleted = browserEngine.deleteProposal(id);
+    deleteProposalInFirestore(id).catch(() => {});
+    return localDeleted;
   },
 
   rateProposal: async (id: string, rating: number, comment?: string): Promise<ProposalRatingResponse> => {
     if (await checkBackendHealth()) {
       try {
-        return await request<ProposalRatingResponse>(`/proposals/${id}/ratings`, {
+        const res = await request<ProposalRatingResponse>(`/proposals/${id}/ratings`, {
           method: 'POST',
           body: JSON.stringify({ rating, comment }),
         });
+        return res;
       } catch (err) {
         if (isClientRejection(err)) throw err;
-        console.warn('Backend rateProposal failed, falling back to browser engine', err);
+        console.warn('Backend rateProposal failed, checking Firestore / browser engine', err);
+      }
+    }
+    if (isFirestoreActiveForWrite()) {
+      const savedRaw = localStorage.getItem('civicgrid_user');
+      const activeUser = savedRaw ? (JSON.parse(savedRaw) as User) : null;
+      const uid = activeUser?.user_id || activeUser?.username;
+      if (uid && uid !== 'guest') {
+        const prop = browserEngine.getProposalDetail(id);
+        const fsRes = await rateProposalInFirestore(prop, uid, activeUser?.username || uid, rating, comment);
+        try {
+          browserEngine.rateProposal(id, rating, comment);
+        } catch {
+          // ignore if local copy already synced
+        }
+        return fsRes;
       }
     }
     return browserEngine.rateProposal(id, rating, comment);
+  },
+
+  updateProposalCompliance: async (id: string, updates: ProposalComplianceUpdateInput): Promise<Proposal> => {
+    if (await checkBackendHealth()) {
+      try {
+        const updated = await request<Proposal>(`/proposals/${id}/compliance`, {
+          method: 'PATCH',
+          body: JSON.stringify(updates),
+        });
+        updateProposalComplianceInFirestore(id, updates).catch(() => {});
+        return updated;
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend updateProposalCompliance failed, falling back to browser engine', err);
+      }
+    }
+    const res = browserEngine.updateProposalCompliance(id, updates);
+    updateProposalComplianceInFirestore(id, updates).catch(() => {});
+    return res;
   },
 
   approveProposal: async (id: string, notes?: string, approved_start_date?: string) => {
@@ -722,15 +819,19 @@ export const api = {
   createCivicIssue: async (data: Partial<CivicIssue>): Promise<CivicIssue> => {
     if (await checkBackendHealth()) {
       try {
-        return await request<CivicIssue>('/civic-issues', {
+        const res = await request<CivicIssue>('/civic-issues', {
           method: 'POST',
           body: JSON.stringify(data),
         });
+        syncCivicIssueToFirestore(res).catch(() => {});
+        return res;
       } catch (err) {
         console.warn('Backend createCivicIssue failed, falling back to browser engine', err);
       }
     }
-    return await browserEngine.createCivicIssue(data);
+    const localRes = await browserEngine.createCivicIssue(data);
+    syncCivicIssueToFirestore(localRes).catch(() => {});
+    return localRes;
   },
 
   upvoteCivicIssue: async (issueId: string): Promise<{ id: string; upvotes: number; message: string }> => {
@@ -743,7 +844,131 @@ export const api = {
         console.warn('Backend upvoteCivicIssue failed, falling back to browser engine', err);
       }
     }
-    return browserEngine.upvoteCivicIssue(issueId);
+    const res = browserEngine.upvoteCivicIssue(issueId);
+    updateCivicIssueInFirestore(issueId, { upvotes: res.upvotes }).catch(() => {});
+    return res;
+  },
+
+  updateCivicIssueStatus: async (issueId: string, updates: CivicIssueStatusUpdateInput): Promise<CivicIssue> => {
+    if (await checkBackendHealth()) {
+      try {
+        const updated = await request<CivicIssue>(`/civic-issues/${issueId}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify(updates),
+        });
+        updateCivicIssueInFirestore(issueId, updates).catch(() => {});
+        return updated;
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend updateCivicIssueStatus failed, falling back to browser engine', err);
+      }
+    }
+    const res = browserEngine.updateCivicIssueStatus(issueId, updates);
+    updateCivicIssueInFirestore(issueId, updates).catch(() => {});
+    return res;
+  },
+
+  escalateCivicIssue: async (issueId: string): Promise<CivicIssue> => {
+    if (await checkBackendHealth()) {
+      try {
+        const res = await request<CivicIssue>(`/civic-issues/${issueId}/escalate`, {
+          method: 'POST',
+        });
+        updateCivicIssueInFirestore(issueId, { escalated: true, upvotes: res.upvotes }).catch(() => {});
+        return res;
+      } catch (err) {
+        console.warn('Backend escalateCivicIssue failed, falling back to browser engine', err);
+      }
+    }
+    const res = browserEngine.escalateCivicIssue(issueId);
+    updateCivicIssueInFirestore(issueId, { escalated: true, upvotes: res.upvotes }).catch(() => {});
+    return res;
+  },
+
+  // ----------------- Government Supply: e-GP Tenders & FY ADP Ledger -----------------
+  getTenders: async (params?: { agency?: string; stage?: string }): Promise<TenderPackage[]> => {
+    if (await checkBackendHealth()) {
+      try {
+        const q = new URLSearchParams();
+        if (params?.agency) q.append('agency', params.agency);
+        if (params?.stage) q.append('stage', params.stage);
+        return await request<TenderPackage[]>(`/tenders?${q.toString()}`);
+      } catch (err) {
+        console.warn('Backend getTenders failed, falling back to browser engine', err);
+      }
+    }
+    return browserEngine.getTenders(params);
+  },
+
+  createTender: async (data: TenderCreateInput): Promise<TenderPackage> => {
+    if (await checkBackendHealth()) {
+      try {
+        const res = await request<TenderPackage>('/tenders', {
+          method: 'POST',
+          body: JSON.stringify(data),
+        });
+        createTenderInFirestore({ ...data, id: res.id }).catch(() => {});
+        return res;
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend createTender failed, falling back to browser engine', err);
+      }
+    }
+    const res = browserEngine.createTenderPackage(data);
+    createTenderInFirestore({ ...data, id: res.id }).catch(() => {});
+    return res;
+  },
+
+  updateTender: async (id: string, updates: TenderUpdateInput): Promise<TenderPackage> => {
+    if (await checkBackendHealth()) {
+      try {
+        const res = await request<TenderPackage>(`/tenders/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(updates),
+        });
+        updateTenderInFirestore(id, updates).catch(() => {});
+        return res;
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend updateTender failed, falling back to browser engine', err);
+      }
+    }
+    const res = browserEngine.updateTenderPackage(id, updates);
+    updateTenderInFirestore(id, updates).catch(() => {});
+    return res;
+  },
+
+  getAdpReleases: async (params?: { fiscal_year?: string; agency?: string }): Promise<AdpRelease[]> => {
+    if (await checkBackendHealth()) {
+      try {
+        const q = new URLSearchParams();
+        if (params?.fiscal_year) q.append('fiscal_year', params.fiscal_year);
+        if (params?.agency) q.append('agency', params.agency);
+        return await request<AdpRelease[]>(`/adp-releases?${q.toString()}`);
+      } catch (err) {
+        console.warn('Backend getAdpReleases failed, falling back to browser engine', err);
+      }
+    }
+    return browserEngine.getAdpReleases(params);
+  },
+
+  createAdpRelease: async (data: AdpReleaseCreateInput): Promise<AdpRelease> => {
+    if (await checkBackendHealth()) {
+      try {
+        const res = await request<AdpRelease>('/adp-releases', {
+          method: 'POST',
+          body: JSON.stringify(data),
+        });
+        createAdpReleaseInFirestore({ ...data, id: res.id, rdpp_status: res.rdpp_status }).catch(() => {});
+        return res;
+      } catch (err) {
+        if (isClientRejection(err)) throw err;
+        console.warn('Backend createAdpRelease failed, falling back to browser engine', err);
+      }
+    }
+    const res = browserEngine.createAdpRelease(data);
+    createAdpReleaseInFirestore({ ...data, id: res.id, rdpp_status: res.rdpp_status }).catch(() => {});
+    return res;
   },
 
   getAuditChain: async (): Promise<AuditChainEntry[]> => {
