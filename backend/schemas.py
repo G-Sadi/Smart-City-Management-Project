@@ -21,6 +21,12 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
     user: UserOut
 
+class FirebaseTokenExchange(BaseModel):
+    id_token: str
+    display_name: Optional[str] = None
+    requested_role: Optional[str] = None
+    agency: Optional[str] = None
+
 # ----------------- Agency Schemas -----------------
 class AgencyBase(BaseModel):
     code: str
@@ -177,6 +183,13 @@ class ProposalStatusUpdate(BaseModel):
     status: str
     review_notes: Optional[str] = None
 
+class ProposalComplianceUpdate(BaseModel):
+    eia_clearance: Optional[str] = None
+    land_acquisition_status: Optional[str] = None
+    finance_concurrence: Optional[bool] = None
+    eirr_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    bcr_ratio: Optional[float] = Field(None, ge=0.1, le=20.0)
+
 class ProposalRatingCreate(BaseModel):
     rating: int = Field(..., ge=1, le=5)
     comment: Optional[str] = None
@@ -228,6 +241,11 @@ class ProposalOut(BaseModel):
     average_rating: Optional[float] = None
     rating_count: int = 0
     user_rating: Optional[int] = None
+    eia_clearance: str = "Pending"
+    land_acquisition_status: str = "Cleared"
+    finance_concurrence: bool = False
+    eirr_pct: float = 14.8
+    bcr_ratio: float = 1.32
 
     class Config:
         from_attributes = True
@@ -302,7 +320,103 @@ class CivicIssueOut(BaseModel):
     photo_url: Optional[str] = None
     upvotes: int = 1
     status: str = "Open"
+    assigned_agency: Optional[str] = None
+    sla_hours: int = 72
+    sla_due_at: Optional[datetime] = None
+    escalated: bool = False
+    resolution_notes: Optional[str] = None
+    updated_by: Optional[str] = None
+    updated_at: Optional[datetime] = None
     created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class CivicIssueStatusUpdate(BaseModel):
+    status: str
+    assigned_agency: Optional[str] = None
+    resolution_notes: Optional[str] = None
+
+# ----------------- Government Supply: e-GP Tenders & FY ADP Ledgers -----------------
+class TenderPackageCreate(BaseModel):
+    package_code: str
+    egp_tender_id: str
+    project_id: Optional[str] = None
+    proposal_id: Optional[str] = None
+    agency: str
+    title: str
+    procurement_method: str = "OTM"
+    official_estimate_cr: float = Field(..., gt=0.0)
+    contract_value_cr: Optional[float] = Field(None, ge=0.0)
+    contractor_name: Optional[str] = None
+    performance_security_pct: float = Field(10.0, ge=0.0, le=30.0)
+    stage: str = "NIT Published"
+    milestone_pct: float = Field(0.0, ge=0.0, le=100.0)
+    ipc_billed_cr: float = Field(0.0, ge=0.0)
+    awarded_date: Optional[date] = None
+
+class TenderPackageUpdate(BaseModel):
+    stage: Optional[str] = None
+    contractor_name: Optional[str] = None
+    contract_value_cr: Optional[float] = Field(None, ge=0.0)
+    milestone_pct: Optional[float] = Field(None, ge=0.0, le=100.0)
+    ipc_billed_cr: Optional[float] = Field(None, ge=0.0)
+    performance_security_pct: Optional[float] = Field(None, ge=0.0, le=30.0)
+
+class TenderPackageOut(BaseModel):
+    id: str
+    package_code: str
+    egp_tender_id: str
+    project_id: Optional[str] = None
+    project_name: Optional[str] = None
+    proposal_id: Optional[str] = None
+    agency: str
+    title: str
+    procurement_method: str
+    official_estimate_cr: float
+    contract_value_cr: Optional[float] = None
+    contractor_name: Optional[str] = None
+    performance_security_pct: float = 10.0
+    stage: str
+    milestone_pct: float = 0.0
+    ipc_billed_cr: float = 0.0
+    awarded_date: Optional[date] = None
+    updated_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+class AdpReleaseCreate(BaseModel):
+    fiscal_year: str
+    project_id: str
+    agency: str
+    adp_allocation_cr: float = Field(..., gt=0.0)
+    fund_released_cr: float = Field(..., ge=0.0)
+    actual_disbursed_cr: float = Field(0.0, ge=0.0)
+    go_reference: Optional[str] = None
+    tranche_label: str = "Q1-Q2 Release"
+    remarks: Optional[str] = None
+    release_date: Optional[date] = None
+
+class AdpReleaseOut(BaseModel):
+    id: str
+    fiscal_year: str
+    project_id: str
+    project_name: Optional[str] = None
+    project_cost_cr: Optional[float] = None
+    project_actual_cost_cr: Optional[float] = None
+    cost_escalation_pct: float = 0.0
+    agency: str
+    adp_allocation_cr: float
+    fund_released_cr: float
+    actual_disbursed_cr: float
+    go_reference: Optional[str] = None
+    tranche_label: str
+    rdpp_status: str
+    remarks: Optional[str] = None
+    release_date: date
+    created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True

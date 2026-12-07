@@ -6,6 +6,7 @@ pandas>=2.2.0
 networkx>=3.3
 python-multipart>=0.0.9
 google-genai>=0.1.0
+google-auth>=2.0.0
 watchdog>=4.0.0
 pyjwt>=2.9.0
 python-dotenv>=1.0.0

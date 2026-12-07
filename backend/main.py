@@ -32,14 +32,17 @@ root_dir = backend_dir.parent
 load_dotenv(backend_dir / ".env")
 load_dotenv(root_dir / ".env")
 
+from google.oauth2 import id_token as google_id_token
+from google.auth.transport import requests as google_auth_requests
+
 from models import (
     Base, Agency, UserType, Constraint, Project, Proposal, ProposalRating, Component, CitizenFeedback, IngestionAudit,
-    CivicIssue, AuditLog
+    CivicIssue, AuditLog, ProcurementPackage, AdpRelease
 )
 from schemas import (
-    LoginRequest, TokenResponse, UserOut,
+    LoginRequest, FirebaseTokenExchange, TokenResponse, UserOut,
     ProjectOut, ProjectDetailOut, ProjectProgressUpdate,
-    ProposalOut, ProposalCreate, ProposalUpdate, ProposalStatusUpdate,
+    ProposalOut, ProposalCreate, ProposalUpdate, ProposalStatusUpdate, ProposalComplianceUpdate,
     ProposalRatingCreate, ProposalRatingOut,
     ProposalApproveRequest, ProposalRejectRequest, TimeframeSuggestionOut,
     ComponentOut, ComponentProgressUpdate,
@@ -47,7 +50,10 @@ from schemas import (
     CitizenFeedbackCreate, CitizenFeedbackOut,
     IngestionAuditOut, AIAdvisorRequest, AIAdvisorResponse,
     AIStatusResponse, AIChatRequest,
-    CivicIssueCreate, CivicIssueOut, AuditLogOut, ScaleBenchmarkOut
+    CivicIssueCreate, CivicIssueOut, CivicIssueStatusUpdate,
+    TenderPackageCreate, TenderPackageUpdate, TenderPackageOut,
+    AdpReleaseCreate, AdpReleaseOut,
+    AuditLogOut, ScaleBenchmarkOut
 )
 from csv_loader import ingest_all_csvs
 from scheduler_engine import RCPSPScheduler
@@ -92,11 +98,37 @@ def ensure_schema_migrations():
     try:
         with engine.begin() as conn:
             if DATABASE_URL.startswith("sqlite"):
-                cols = [row[1] for row in conn.execute(text("PRAGMA table_info(proposals)")).fetchall()]
-                if "average_rating" not in cols:
+                prop_cols = [row[1] for row in conn.execute(text("PRAGMA table_info(proposals)")).fetchall()]
+                if "average_rating" not in prop_cols:
                     conn.execute(text("ALTER TABLE proposals ADD COLUMN average_rating FLOAT"))
-                if "rating_count" not in cols:
+                if "rating_count" not in prop_cols:
                     conn.execute(text("ALTER TABLE proposals ADD COLUMN rating_count INTEGER DEFAULT 0"))
+                if "eia_clearance" not in prop_cols:
+                    conn.execute(text("ALTER TABLE proposals ADD COLUMN eia_clearance VARCHAR(40) DEFAULT 'Pending'"))
+                if "land_acquisition_status" not in prop_cols:
+                    conn.execute(text("ALTER TABLE proposals ADD COLUMN land_acquisition_status VARCHAR(40) DEFAULT 'Cleared'"))
+                if "finance_concurrence" not in prop_cols:
+                    conn.execute(text("ALTER TABLE proposals ADD COLUMN finance_concurrence BOOLEAN DEFAULT 0"))
+                if "eirr_pct" not in prop_cols:
+                    conn.execute(text("ALTER TABLE proposals ADD COLUMN eirr_pct FLOAT DEFAULT 14.8"))
+                if "bcr_ratio" not in prop_cols:
+                    conn.execute(text("ALTER TABLE proposals ADD COLUMN bcr_ratio FLOAT DEFAULT 1.32"))
+
+                issue_cols = [row[1] for row in conn.execute(text("PRAGMA table_info(civic_issues)")).fetchall()]
+                if "assigned_agency" not in issue_cols:
+                    conn.execute(text("ALTER TABLE civic_issues ADD COLUMN assigned_agency VARCHAR(50)"))
+                if "sla_hours" not in issue_cols:
+                    conn.execute(text("ALTER TABLE civic_issues ADD COLUMN sla_hours INTEGER DEFAULT 72"))
+                if "sla_due_at" not in issue_cols:
+                    conn.execute(text("ALTER TABLE civic_issues ADD COLUMN sla_due_at DATETIME"))
+                if "escalated" not in issue_cols:
+                    conn.execute(text("ALTER TABLE civic_issues ADD COLUMN escalated BOOLEAN DEFAULT 0"))
+                if "resolution_notes" not in issue_cols:
+                    conn.execute(text("ALTER TABLE civic_issues ADD COLUMN resolution_notes TEXT"))
+                if "updated_by" not in issue_cols:
+                    conn.execute(text("ALTER TABLE civic_issues ADD COLUMN updated_by VARCHAR(100)"))
+                if "updated_at" not in issue_cols:
+                    conn.execute(text("ALTER TABLE civic_issues ADD COLUMN updated_at DATETIME"))
     except Exception as ex:
         logger.warning(f"Schema migration check warning: {ex}")
 
@@ -229,6 +261,73 @@ def start_file_watcher():
     except Exception as e:
         logger.warning(f"Could not start File Watcher: {e}")
 
+def seed_government_supply_records(db: Session):
+    """Ensure baseline e-GP tenders & FY ADP release ledgers exist for seeded municipal projects."""
+    sample_projects = db.query(Project).order_by(Project.cost.desc()).limit(6).all()
+    if not sample_projects:
+        return
+
+    if db.query(ProcurementPackage).count() == 0:
+        stages = ["Work Order Active", "NOA Issued", "Evaluation", "NIT Published", "Completed", "Work Order Active"]
+        methods = ["OTM", "OTM", "RFP", "LTM", "OTM", "RFP"]
+        contractors = [
+            "Dhaka Metro Civil Works Ltd.",
+            "Bengal Infrastructure Consortium",
+            "Padma Urban Engineering JV",
+            "Savar Eco-Drain Builders",
+            "Delta Bridge & Transit Co.",
+            "Karnafuli Smart Systems Ltd.",
+        ]
+        for idx, p in enumerate(sample_projects):
+            est = round(max(2.0, float(p.cost) * 0.42), 2)
+            awarded = round(est * 0.96, 2) if stages[idx] in ("Work Order Active", "NOA Issued", "Completed") else None
+            milestone = 100.0 if stages[idx] == "Completed" else (round(min(92.0, max(15.0, float(p.completion or 25.0))), 1) if stages[idx] == "Work Order Active" else 0.0)
+            billed = round((awarded or 0.0) * (milestone / 100.0), 2)
+            pkg = ProcurementPackage(
+                id=f"pkg_{p.project_id}_{idx + 1}",
+                package_code=f"{p.exec}/{methods[idx]}/2026-W{idx + 1:02d}",
+                egp_tender_id=f"eGP-{984100 + idx * 137}",
+                project_id=p.project_id,
+                agency=p.exec,
+                title=f"{p.name} — Civil & Electro-Mechanical Lot-{idx + 1}",
+                procurement_method=methods[idx],
+                official_estimate_cr=est,
+                contract_value_cr=awarded,
+                contractor_name=contractors[idx] if awarded else None,
+                performance_security_pct=10.0,
+                stage=stages[idx],
+                milestone_pct=milestone,
+                ipc_billed_cr=billed,
+                awarded_date=date(2025, 8, 15) if awarded else None,
+            )
+            db.add(pkg)
+        db.commit()
+
+    if db.query(AdpRelease).count() == 0:
+        for idx, p in enumerate(sample_projects):
+            alloc = round(max(4.0, float(p.cost) / max(1, int(p.timespan or 2))), 2)
+            released = round(alloc * (0.95 if idx % 2 == 0 else 0.72), 2)
+            disbursed = round(released * (0.88 if idx != 2 else 0.45), 2)
+            esc_pct = ((float(p.actual_cost or 0) - float(p.cost or 1)) / max(1.0, float(p.cost or 1))) * 100.0
+            rdpp_state = "RDPP Review Required" if (esc_pct > 15.0 or p.status == "Delayed") else "Within DPP Limit"
+            rel = AdpRelease(
+                id=f"adp_{p.project_id}_2526",
+                fiscal_year="FY 2025-26",
+                project_id=p.project_id,
+                agency=p.exec,
+                adp_allocation_cr=alloc,
+                fund_released_cr=released,
+                actual_disbursed_cr=disbursed,
+                go_reference=f"GO-27.00.0000.041.26-{108 + idx}",
+                tranche_label="Q1-Q3 Combined Tranche",
+                rdpp_status=rdpp_state,
+                remarks="Aligned with Finance Division & Planning Commission ADP ceiling.",
+                release_date=date(2026, 1, 18),
+            )
+            db.add(rel)
+        db.commit()
+
+
 # ----------------- Startup Lifecycle -----------------
 @app.on_event("startup")
 def startup_event():
@@ -247,7 +346,9 @@ def startup_event():
             logger.info("Initial RCPSP schedule recalculation complete.")
         else:
             logger.info(f"Database contains {proj_count} existing projects. Ready.")
-        
+
+        seed_government_supply_records(db)
+
         # Start watcher
         start_file_watcher()
     except Exception as e:
@@ -333,6 +434,67 @@ def get_me(user: Dict[str, Any] = Depends(get_current_user)):
         role=user.get("role", "APP"),
         committee=user.get("committee"),
         agency=user.get("agency")
+    )
+
+@app.post("/api/auth/firebase", response_model=TokenResponse)
+def exchange_firebase_token(payload: FirebaseTokenExchange):
+    """
+    Verify a real Firebase Auth ID token using Google public certificates and map it
+    to an authenticated CivicGrid RBAC session without allowing arbitrary client-side privilege escalation.
+    """
+    fb_project_id = os.getenv("FIREBASE_PROJECT_ID") or os.getenv("VITE_FIREBASE_PROJECT_ID") or None
+    try:
+        claims = google_id_token.verify_firebase_token(
+            payload.id_token,
+            google_auth_requests.Request(),
+            audience=fb_project_id,
+        )
+    except Exception as ex:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"Invalid or expired Firebase ID token: {ex}",
+        )
+
+    uid = str(claims.get("user_id") or claims.get("sub") or "").strip()
+    if not uid:
+        raise HTTPException(status_code=401, detail="Firebase token missing subject UID")
+
+    email = str(claims.get("email") or "").strip().lower()
+    verified_role = str(claims.get("role") or "").strip().upper()
+    verified_agency = claims.get("agency")
+
+    admin_emails = {
+        e.strip().lower()
+        for e in os.getenv("FIREBASE_ADMIN_EMAILS", "").split(",")
+        if e.strip()
+    }
+    if not verified_role:
+        if email and email in admin_emails:
+            verified_role = "SYSADMIN"
+        else:
+            # Fail-closed default: newly authenticated Firebase users are Citizen (`APP`) unless granted custom claims/admin allowlist
+            verified_role = "APP"
+
+    if verified_role not in ("SYSADMIN", "ECNEC", "MOP", "EXEC", "APP"):
+        verified_role = "APP"
+
+    display_name = (
+        payload.display_name
+        or claims.get("name")
+        or (email.split("@")[0] if email else uid[:12])
+    )
+    user_info = {
+        "user_id": uid,
+        "username": email or display_name,
+        "role": verified_role,
+        "committee": f"Firebase Verified ({verified_role})" if verified_role != "APP" else "Firebase Verified Citizen",
+        "agency": verified_agency,
+    }
+    token = create_access_token(user_info)
+    return TokenResponse(
+        access_token=token,
+        token_type="bearer",
+        user=UserOut(**user_info),
     )
 
 # ----------------- Projects Endpoints -----------------
@@ -539,7 +701,12 @@ def _serialize_proposal(prop: Proposal, db: Session, current_user: Optional[Dict
         components=[ComponentOut.model_validate(c) for c in comps],
         average_rating=avg_r,
         rating_count=r_cnt,
-        user_rating=u_rating
+        user_rating=u_rating,
+        eia_clearance=prop.eia_clearance or "Pending",
+        land_acquisition_status=prop.land_acquisition_status or "Cleared",
+        finance_concurrence=bool(prop.finance_concurrence),
+        eirr_pct=float(prop.eirr_pct if prop.eirr_pct is not None else 14.8),
+        bcr_ratio=float(prop.bcr_ratio if prop.bcr_ratio is not None else 1.32),
     )
 
 def _transition_proposal_to_project(prop: Proposal, db: Session, approved_start_date: Optional[date] = None) -> str:
@@ -648,7 +815,12 @@ def list_proposals(
             components=[ComponentOut.model_validate(c) for c in comps],
             average_rating=avg_r,
             rating_count=r_cnt,
-            user_rating=user_rating_map.get(p.proposal_id)
+            user_rating=user_rating_map.get(p.proposal_id),
+            eia_clearance=p.eia_clearance or "Pending",
+            land_acquisition_status=p.land_acquisition_status or "Cleared",
+            finance_concurrence=bool(p.finance_concurrence),
+            eirr_pct=float(p.eirr_pct if p.eirr_pct is not None else 14.8),
+            bcr_ratio=float(p.bcr_ratio if p.bcr_ratio is not None else 1.32),
         ))
     return results
 
@@ -901,6 +1073,38 @@ def delete_proposal(
         details=f"Deleted proposal {proposal_id} ({prop_name})"
     )
     return {"message": f"Proposal {proposal_id} deleted successfully.", "proposal_id": proposal_id}
+
+@app.patch("/api/proposals/{proposal_id}/compliance", response_model=ProposalOut)
+def update_proposal_compliance(
+    proposal_id: str,
+    comp_in: ProposalComplianceUpdate,
+    user: Dict[str, Any] = Depends(require_proposal_status_manager),
+    db: Session = Depends(get_db)
+):
+    prop = db.query(Proposal).filter_by(proposal_id=proposal_id).first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+
+    if comp_in.eia_clearance is not None:
+        prop.eia_clearance = comp_in.eia_clearance
+    if comp_in.land_acquisition_status is not None:
+        prop.land_acquisition_status = comp_in.land_acquisition_status
+    if comp_in.finance_concurrence is not None:
+        prop.finance_concurrence = comp_in.finance_concurrence
+    if comp_in.eirr_pct is not None:
+        prop.eirr_pct = comp_in.eirr_pct
+    if comp_in.bcr_ratio is not None:
+        prop.bcr_ratio = comp_in.bcr_ratio
+
+    db.commit()
+    append_audit_log(
+        db,
+        action="PROPOSAL_COMPLIANCE_UPDATED",
+        actor=user.get("username", "officer"),
+        details=f"Updated DPP clearances on {proposal_id} (EIA={prop.eia_clearance}, Land={prop.land_acquisition_status}, Fin={prop.finance_concurrence})"
+    )
+    db.refresh(prop)
+    return _serialize_proposal(prop, db, user)
 
 @app.post("/api/proposals/{proposal_id}/ratings", response_model=ProposalRatingOut)
 def rate_proposal(
@@ -1588,63 +1792,17 @@ def get_single_project_risk(project_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Project not found")
     return res
 
-# ----------------- Citizen Civic Issue Reporting & Upvoting -----------------
-@app.get("/api/civic-issues", response_model=List[CivicIssueOut])
-def list_civic_issues(project_id: Optional[str] = None, db: Session = Depends(get_db)):
-    query = db.query(CivicIssue)
-    if project_id:
-        query = query.filter_by(project_id=project_id)
-    issues = query.order_by(CivicIssue.upvotes.desc(), CivicIssue.created_at.desc()).all()
-    results = []
-    for issue in issues:
-        proj = db.query(Project).filter_by(project_id=issue.project_id).first()
-        results.append(CivicIssueOut(
-            id=issue.id,
-            project_id=issue.project_id,
-            project_name=proj.name if proj else issue.project_id,
-            category=issue.category,
-            description=issue.description,
-            citizen_name=issue.citizen_name,
-            citizen_phone=issue.citizen_phone,
-            location_name=issue.location_name,
-            latitude=issue.latitude,
-            longitude=issue.longitude,
-            photo_url=issue.photo_url,
-            upvotes=issue.upvotes,
-            status=issue.status,
-            created_at=issue.created_at
-        ))
-    return results
+# ----------------- Citizen Civic Issue Reporting, SLA & Escalation -----------------
+CATEGORY_SLA_HOURS = {
+    "Safety Hazard": 48,
+    "Waterlogging": 72,
+    "Traffic Bottleneck": 72,
+    "Work Stalled": 120,
+    "Road Damage": 168,
+}
 
-@app.post("/api/civic-issues", response_model=CivicIssueOut)
-def create_civic_issue(issue_in: CivicIssueCreate, db: Session = Depends(get_db)):
-    proj = db.query(Project).filter_by(project_id=issue_in.project_id).first()
-    new_id = f"issue_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-    issue = CivicIssue(
-        id=new_id,
-        project_id=issue_in.project_id,
-        category=issue_in.category,
-        description=issue_in.description,
-        citizen_name=issue_in.citizen_name or "Anonymous Citizen",
-        citizen_phone=issue_in.citizen_phone,
-        location_name=issue_in.location_name or (proj.location if proj else "Dhaka Urban Core"),
-        latitude=issue_in.latitude or (proj.latitude if proj else 23.8103),
-        longitude=issue_in.longitude or (proj.longitude if proj else 90.4125),
-        photo_url=issue_in.photo_url,
-        upvotes=1,
-        status="Open"
-    )
-    db.add(issue)
-    db.commit()
-    db.refresh(issue)
-
-    append_audit_log(
-        db,
-        action="CIVIC_ISSUE_REPORTED",
-        actor=issue.citizen_name,
-        details=f"Reported {issue.category} for project {issue.project_id} ({issue.location_name})"
-    )
-
+def _serialize_civic_issue(issue: CivicIssue, db: Session) -> CivicIssueOut:
+    proj = db.query(Project).filter_by(project_id=issue.project_id).first()
     return CivicIssueOut(
         id=issue.id,
         project_id=issue.project_id,
@@ -1659,8 +1817,61 @@ def create_civic_issue(issue_in: CivicIssueCreate, db: Session = Depends(get_db)
         photo_url=issue.photo_url,
         upvotes=issue.upvotes,
         status=issue.status,
-        created_at=issue.created_at
+        assigned_agency=issue.assigned_agency or (proj.exec if proj else None),
+        sla_hours=issue.sla_hours or CATEGORY_SLA_HOURS.get(issue.category, 72),
+        sla_due_at=issue.sla_due_at or (issue.created_at + timedelta(hours=issue.sla_hours or 72)),
+        escalated=bool(issue.escalated),
+        resolution_notes=issue.resolution_notes,
+        updated_by=issue.updated_by,
+        updated_at=issue.updated_at or issue.created_at,
+        created_at=issue.created_at,
     )
+
+@app.get("/api/civic-issues", response_model=List[CivicIssueOut])
+def list_civic_issues(project_id: Optional[str] = None, db: Session = Depends(get_db)):
+    query = db.query(CivicIssue)
+    if project_id:
+        query = query.filter_by(project_id=project_id)
+    issues = query.order_by(CivicIssue.upvotes.desc(), CivicIssue.created_at.desc()).all()
+    return [_serialize_civic_issue(issue, db) for issue in issues]
+
+@app.post("/api/civic-issues", response_model=CivicIssueOut)
+def create_civic_issue(issue_in: CivicIssueCreate, db: Session = Depends(get_db)):
+    proj = db.query(Project).filter_by(project_id=issue_in.project_id).first()
+    new_id = f"issue_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    sla_hrs = CATEGORY_SLA_HOURS.get(issue_in.category, 72)
+    now_dt = datetime.utcnow()
+    issue = CivicIssue(
+        id=new_id,
+        project_id=issue_in.project_id,
+        category=issue_in.category,
+        description=issue_in.description,
+        citizen_name=issue_in.citizen_name or "Anonymous Citizen",
+        citizen_phone=issue_in.citizen_phone,
+        location_name=issue_in.location_name or (proj.location if proj else "Dhaka Urban Core"),
+        latitude=issue_in.latitude or (proj.latitude if proj else 23.8103),
+        longitude=issue_in.longitude or (proj.longitude if proj else 90.4125),
+        photo_url=issue_in.photo_url,
+        upvotes=1,
+        status="Open",
+        assigned_agency=proj.exec if proj else "LGD",
+        sla_hours=sla_hrs,
+        sla_due_at=now_dt + timedelta(hours=sla_hrs),
+        escalated=False,
+        updated_at=now_dt,
+    )
+    db.add(issue)
+    db.commit()
+    db.refresh(issue)
+
+    append_audit_log(
+        db,
+        action="CIVIC_ISSUE_REPORTED",
+        actor=issue.citizen_name,
+        details=f"Reported {issue.category} for project {issue.project_id} ({issue.location_name}) [SLA {sla_hrs}h]"
+    )
+
+    return _serialize_civic_issue(issue, db)
 
 @app.post("/api/civic-issues/{issue_id}/upvote")
 def upvote_civic_issue(issue_id: str, db: Session = Depends(get_db)):
@@ -1670,6 +1881,303 @@ def upvote_civic_issue(issue_id: str, db: Session = Depends(get_db)):
     issue.upvotes = (issue.upvotes or 0) + 1
     db.commit()
     return {"id": issue.id, "upvotes": issue.upvotes, "message": "Upvoted successfully"}
+
+@app.patch("/api/civic-issues/{issue_id}/status", response_model=CivicIssueOut)
+def update_civic_issue_status(
+    issue_id: str,
+    status_in: CivicIssueStatusUpdate,
+    user: Dict[str, Any] = Depends(require_proposal_status_manager),
+    db: Session = Depends(get_db)
+):
+    issue = db.query(CivicIssue).filter_by(id=issue_id).first()
+    if not issue:
+        raise HTTPException(status_code=404, detail="Civic issue not found")
+
+    allowed = {"Open", "Assigned", "Under Investigation", "Remediated", "Closed"}
+    if status_in.status not in allowed:
+        raise HTTPException(status_code=400, detail=f"Invalid issue status. Allowed: {', '.join(sorted(allowed))}")
+
+    issue.status = status_in.status
+    if status_in.assigned_agency is not None:
+        issue.assigned_agency = status_in.assigned_agency
+    if status_in.resolution_notes is not None:
+        issue.resolution_notes = status_in.resolution_notes
+    issue.updated_by = user.get("username", "officer")
+    issue.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(issue)
+
+    append_audit_log(
+        db,
+        action="GRS_ISSUE_STATUS_UPDATED",
+        actor=issue.updated_by,
+        details=f"Ticket {issue.id} moved to {issue.status} (agency={issue.assigned_agency})"
+    )
+    return _serialize_civic_issue(issue, db)
+
+@app.post("/api/civic-issues/{issue_id}/escalate", response_model=CivicIssueOut)
+def escalate_civic_issue(
+    issue_id: str,
+    db: Session = Depends(get_db)
+):
+    issue = db.query(CivicIssue).filter_by(id=issue_id).first()
+    if not issue:
+        raise HTTPException(status_code=404, detail="Civic issue not found")
+    issue.escalated = True
+    issue.upvotes = (issue.upvotes or 1) + 1
+    issue.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(issue)
+    append_audit_log(
+        db,
+        action="GRS_SLA_ESCALATION",
+        actor="CITIZEN_PORTAL",
+        details=f"Escalated civic issue {issue.id} ({issue.category}) for immediate ministerial intervention"
+    )
+    return _serialize_civic_issue(issue, db)
+
+# ----------------- Government Supply: e-GP Tenders & FY ADP Ledger -----------------
+@app.get("/api/tenders", response_model=List[TenderPackageOut])
+def list_tenders(agency: Optional[str] = None, stage: Optional[str] = None, db: Session = Depends(get_db)):
+    q = db.query(ProcurementPackage)
+    if agency:
+        q = q.filter(ProcurementPackage.agency == agency)
+    if stage:
+        q = q.filter(ProcurementPackage.stage == stage)
+    rows = q.order_by(ProcurementPackage.updated_at.desc()).all()
+    proj_names = {p.project_id: p.name for p in db.query(Project.project_id, Project.name).all()}
+    return [
+        TenderPackageOut(
+            id=r.id,
+            package_code=r.package_code,
+            egp_tender_id=r.egp_tender_id,
+            project_id=r.project_id,
+            project_name=proj_names.get(r.project_id, r.project_id) if r.project_id else None,
+            proposal_id=r.proposal_id,
+            agency=r.agency,
+            title=r.title,
+            procurement_method=r.procurement_method,
+            official_estimate_cr=r.official_estimate_cr,
+            contract_value_cr=r.contract_value_cr,
+            contractor_name=r.contractor_name,
+            performance_security_pct=r.performance_security_pct,
+            stage=r.stage,
+            milestone_pct=r.milestone_pct,
+            ipc_billed_cr=r.ipc_billed_cr,
+            awarded_date=r.awarded_date,
+            updated_at=r.updated_at,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+@app.post("/api/tenders", response_model=TenderPackageOut)
+def create_tender_package(
+    pkg_in: TenderPackageCreate,
+    user: Dict[str, Any] = Depends(require_proposal_manager),
+    db: Session = Depends(get_db)
+):
+    pkg = ProcurementPackage(
+        id=f"pkg_{uuid.uuid4().hex[:8]}",
+        package_code=pkg_in.package_code.strip(),
+        egp_tender_id=pkg_in.egp_tender_id.strip(),
+        project_id=pkg_in.project_id,
+        proposal_id=pkg_in.proposal_id,
+        agency=pkg_in.agency.strip(),
+        title=pkg_in.title.strip(),
+        procurement_method=pkg_in.procurement_method,
+        official_estimate_cr=pkg_in.official_estimate_cr,
+        contract_value_cr=pkg_in.contract_value_cr,
+        contractor_name=pkg_in.contractor_name,
+        performance_security_pct=pkg_in.performance_security_pct,
+        stage=pkg_in.stage,
+        milestone_pct=pkg_in.milestone_pct,
+        ipc_billed_cr=pkg_in.ipc_billed_cr,
+        awarded_date=pkg_in.awarded_date,
+    )
+    db.add(pkg)
+    db.commit()
+    db.refresh(pkg)
+    append_audit_log(
+        db,
+        action="EGP_TENDER_CREATED",
+        actor=user.get("username", "officer"),
+        details=f"Registered {pkg.package_code} ({pkg.egp_tender_id}, est={pkg.official_estimate_cr} Cr Tk)"
+    )
+    proj = db.query(Project).filter_by(project_id=pkg.project_id).first() if pkg.project_id else None
+    return TenderPackageOut(
+        id=pkg.id,
+        package_code=pkg.package_code,
+        egp_tender_id=pkg.egp_tender_id,
+        project_id=pkg.project_id,
+        project_name=proj.name if proj else None,
+        proposal_id=pkg.proposal_id,
+        agency=pkg.agency,
+        title=pkg.title,
+        procurement_method=pkg.procurement_method,
+        official_estimate_cr=pkg.official_estimate_cr,
+        contract_value_cr=pkg.contract_value_cr,
+        contractor_name=pkg.contractor_name,
+        performance_security_pct=pkg.performance_security_pct,
+        stage=pkg.stage,
+        milestone_pct=pkg.milestone_pct,
+        ipc_billed_cr=pkg.ipc_billed_cr,
+        awarded_date=pkg.awarded_date,
+        updated_at=pkg.updated_at,
+        created_at=pkg.created_at,
+    )
+
+@app.patch("/api/tenders/{tender_id}", response_model=TenderPackageOut)
+def update_tender_package(
+    tender_id: str,
+    pkg_in: TenderPackageUpdate,
+    user: Dict[str, Any] = Depends(require_proposal_manager),
+    db: Session = Depends(get_db)
+):
+    pkg = db.query(ProcurementPackage).filter_by(id=tender_id).first()
+    if not pkg:
+        raise HTTPException(status_code=404, detail="Tender package not found")
+    if pkg_in.stage is not None:
+        pkg.stage = pkg_in.stage
+    if pkg_in.contractor_name is not None:
+        pkg.contractor_name = pkg_in.contractor_name
+    if pkg_in.contract_value_cr is not None:
+        pkg.contract_value_cr = pkg_in.contract_value_cr
+    if pkg_in.milestone_pct is not None:
+        pkg.milestone_pct = pkg_in.milestone_pct
+    if pkg_in.ipc_billed_cr is not None:
+        pkg.ipc_billed_cr = pkg_in.ipc_billed_cr
+    if pkg_in.performance_security_pct is not None:
+        pkg.performance_security_pct = pkg_in.performance_security_pct
+    pkg.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(pkg)
+    append_audit_log(
+        db,
+        action="EGP_TENDER_UPDATED",
+        actor=user.get("username", "officer"),
+        details=f"Updated tender {pkg.egp_tender_id} (stage={pkg.stage}, milestone={pkg.milestone_pct}%)"
+    )
+    proj = db.query(Project).filter_by(project_id=pkg.project_id).first() if pkg.project_id else None
+    return TenderPackageOut(
+        id=pkg.id,
+        package_code=pkg.package_code,
+        egp_tender_id=pkg.egp_tender_id,
+        project_id=pkg.project_id,
+        project_name=proj.name if proj else None,
+        proposal_id=pkg.proposal_id,
+        agency=pkg.agency,
+        title=pkg.title,
+        procurement_method=pkg.procurement_method,
+        official_estimate_cr=pkg.official_estimate_cr,
+        contract_value_cr=pkg.contract_value_cr,
+        contractor_name=pkg.contractor_name,
+        performance_security_pct=pkg.performance_security_pct,
+        stage=pkg.stage,
+        milestone_pct=pkg.milestone_pct,
+        ipc_billed_cr=pkg.ipc_billed_cr,
+        awarded_date=pkg.awarded_date,
+        updated_at=pkg.updated_at,
+        created_at=pkg.created_at,
+    )
+
+@app.get("/api/adp-releases", response_model=List[AdpReleaseOut])
+def list_adp_releases(fiscal_year: Optional[str] = None, agency: Optional[str] = None, db: Session = Depends(get_db)):
+    q = db.query(AdpRelease)
+    if fiscal_year:
+        q = q.filter(AdpRelease.fiscal_year == fiscal_year)
+    if agency:
+        q = q.filter(AdpRelease.agency == agency)
+    rows = q.order_by(AdpRelease.release_date.desc()).all()
+    proj_map = {p.project_id: p for p in db.query(Project).all()}
+    out = []
+    for r in rows:
+        p = proj_map.get(r.project_id)
+        cost_cr = float(p.cost) if p else 0.0
+        actual_cr = float(p.actual_cost) if p else 0.0
+        esc_pct = round(((actual_cr - cost_cr) / cost_cr) * 100.0, 1) if cost_cr > 0 else 0.0
+        rdpp_status = r.rdpp_status
+        if esc_pct > 15.0 or (p and p.status == "Delayed"):
+            rdpp_status = "RDPP Review Required"
+        out.append(
+            AdpReleaseOut(
+                id=r.id,
+                fiscal_year=r.fiscal_year,
+                project_id=r.project_id,
+                project_name=p.name if p else r.project_id,
+                project_cost_cr=cost_cr,
+                project_actual_cost_cr=actual_cr,
+                cost_escalation_pct=max(0.0, esc_pct),
+                agency=r.agency,
+                adp_allocation_cr=r.adp_allocation_cr,
+                fund_released_cr=r.fund_released_cr,
+                actual_disbursed_cr=r.actual_disbursed_cr,
+                go_reference=r.go_reference,
+                tranche_label=r.tranche_label,
+                rdpp_status=rdpp_status,
+                remarks=r.remarks,
+                release_date=r.release_date,
+                created_at=r.created_at,
+            )
+        )
+    return out
+
+@app.post("/api/adp-releases", response_model=AdpReleaseOut)
+def create_adp_release(
+    rel_in: AdpReleaseCreate,
+    user: Dict[str, Any] = Depends(require_proposal_status_manager),
+    db: Session = Depends(get_db)
+):
+    proj = db.query(Project).filter_by(project_id=rel_in.project_id).first()
+    if not proj:
+        raise HTTPException(status_code=404, detail=f"Project {rel_in.project_id} not found")
+    cost_cr = float(proj.cost or 1.0)
+    actual_cr = float(proj.actual_cost or 0.0)
+    esc_pct = round(((actual_cr - cost_cr) / cost_cr) * 100.0, 1) if cost_cr > 0 else 0.0
+    rdpp_state = "RDPP Review Required" if (esc_pct > 15.0 or proj.status == "Delayed") else "Within DPP Limit"
+
+    rel = AdpRelease(
+        id=f"adp_{uuid.uuid4().hex[:8]}",
+        fiscal_year=rel_in.fiscal_year,
+        project_id=rel_in.project_id,
+        agency=rel_in.agency,
+        adp_allocation_cr=rel_in.adp_allocation_cr,
+        fund_released_cr=rel_in.fund_released_cr,
+        actual_disbursed_cr=rel_in.actual_disbursed_cr,
+        go_reference=rel_in.go_reference,
+        tranche_label=rel_in.tranche_label,
+        rdpp_status=rdpp_state,
+        remarks=rel_in.remarks,
+        release_date=rel_in.release_date or date.today(),
+    )
+    db.add(rel)
+    db.commit()
+    db.refresh(rel)
+    append_audit_log(
+        db,
+        action="ADP_FUND_RELEASED",
+        actor=user.get("username", "officer"),
+        details=f"Recorded {rel.fiscal_year} release {rel.fund_released_cr} Cr Tk for {rel.project_id} (Ref: {rel.go_reference or 'N/A'})"
+    )
+    return AdpReleaseOut(
+        id=rel.id,
+        fiscal_year=rel.fiscal_year,
+        project_id=rel.project_id,
+        project_name=proj.name,
+        project_cost_cr=cost_cr,
+        project_actual_cost_cr=actual_cr,
+        cost_escalation_pct=max(0.0, esc_pct),
+        agency=rel.agency,
+        adp_allocation_cr=rel.adp_allocation_cr,
+        fund_released_cr=rel.fund_released_cr,
+        actual_disbursed_cr=rel.actual_disbursed_cr,
+        go_reference=rel.go_reference,
+        tranche_label=rel.tranche_label,
+        rdpp_status=rel.rdpp_status,
+        remarks=rel.remarks,
+        release_date=rel.release_date,
+        created_at=rel.created_at,
+    )
 
 # ----------------- Live Municipal Telemetry -----------------
 ZONE_COORDINATES = [

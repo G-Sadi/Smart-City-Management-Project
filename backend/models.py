@@ -93,6 +93,14 @@ class Proposal(Base):
     approved_at = Column(DateTime, nullable=True)
     average_rating = Column(Float, nullable=True)
     rating_count = Column(Integer, default=0)
+
+    # Pre-Approval Compliance & Economic Feasibility (Bangladesh DPP Readiness)
+    eia_clearance = Column(String(40), default="Pending")  # 'Cleared', 'In Review', 'Pending', 'Exempt'
+    land_acquisition_status = Column(String(40), default="Cleared")  # 'Cleared', 'DC NOC Pending', 'Not Required'
+    finance_concurrence = Column(Boolean, default=False)
+    eirr_pct = Column(Float, default=14.8)
+    bcr_ratio = Column(Float, default=1.32)
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -186,10 +194,60 @@ class CivicIssue(Base):
     longitude = Column(Float, nullable=True)
     photo_url = Column(Text, nullable=True)  # Base64 data URL
     upvotes = Column(Integer, default=1)
-    status = Column(String(50), default="Open", index=True)  # 'Open', 'Under Investigation', 'Remediated'
+    status = Column(String(50), default="Open", index=True)  # 'Open', 'Assigned', 'Under Investigation', 'Remediated', 'Closed'
+    assigned_agency = Column(String(50), nullable=True, index=True)
+    sla_hours = Column(Integer, default=72)
+    sla_due_at = Column(DateTime, nullable=True)
+    escalated = Column(Boolean, default=False)
+    resolution_notes = Column(Text, nullable=True)
+    updated_by = Column(String(100), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     project = relationship("Project", back_populates="civic_issues")
+
+
+class ProcurementPackage(Base):
+    """e-GP Tender & Contractor Milestone Procurement Tracking."""
+    __tablename__ = "tenders"
+
+    id = Column(String(50), primary_key=True, index=True)
+    package_code = Column(String(60), nullable=False, index=True)
+    egp_tender_id = Column(String(50), nullable=False, index=True)
+    project_id = Column(String(50), ForeignKey("projects.project_id", ondelete="SET NULL"), nullable=True, index=True)
+    proposal_id = Column(String(50), ForeignKey("proposals.proposal_id", ondelete="SET NULL"), nullable=True, index=True)
+    agency = Column(String(50), nullable=False, index=True)
+    title = Column(String(255), nullable=False)
+    procurement_method = Column(String(30), default="OTM")  # OTM, LTM, RFP, DPM
+    official_estimate_cr = Column(Float, nullable=False)
+    contract_value_cr = Column(Float, nullable=True)
+    contractor_name = Column(String(200), nullable=True)
+    performance_security_pct = Column(Float, default=10.0)
+    stage = Column(String(50), default="NIT Published", index=True)
+    milestone_pct = Column(Float, default=0.0)
+    ipc_billed_cr = Column(Float, default=0.0)
+    awarded_date = Column(Date, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AdpRelease(Base):
+    """Fiscal Year ADP Allocation, Ministry Fund Release & RDPP Revision Ledger."""
+    __tablename__ = "adp_releases"
+
+    id = Column(String(50), primary_key=True, index=True)
+    fiscal_year = Column(String(20), nullable=False, index=True)
+    project_id = Column(String(50), ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False, index=True)
+    agency = Column(String(50), nullable=False, index=True)
+    adp_allocation_cr = Column(Float, nullable=False)
+    fund_released_cr = Column(Float, nullable=False)
+    actual_disbursed_cr = Column(Float, default=0.0)
+    go_reference = Column(String(100), nullable=True)
+    tranche_label = Column(String(60), default="Q1-Q2 Release")
+    rdpp_status = Column(String(50), default="Within DPP Limit")
+    remarks = Column(Text, nullable=True)
+    release_date = Column(Date, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class AuditLog(Base):
